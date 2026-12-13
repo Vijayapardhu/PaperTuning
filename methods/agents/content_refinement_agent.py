@@ -38,7 +38,7 @@ class ContentRefinementAgent:
         experimental_log_path: str,
         citation_map_path: str,
         guidelines_path: str,
-        model_name: str = "gemini-3.1-pro-preview",
+        model_name: str = "nvidia/nemotron-3-ultra-550b-a55b",
         max_reflections: int = 3,
         work_dir: str = "./paper_workspace",
     ):
@@ -225,12 +225,24 @@ Respond in JSON format with the following structure:
         ) as f:
             f.write(self.current_tex)
 
-        compile_latex(self.work_dir, initial_pdf_path, "initial_draft")
+        initial_compile_ok = compile_latex(self.work_dir, initial_pdf_path, "initial_draft")
         print(f" >> Initial PDF saved to {initial_pdf_path}")
 
-        if not os.path.exists(initial_pdf_path):
-            print(" >> Error: Initial PDF failed to compile. Cannot review.")
-            return f" >> Error: Initial PDF '{initial_pdf_path}' failed to compile. Cannot review."
+        pdf_compilation_available = initial_compile_ok and os.path.exists(initial_pdf_path)
+        if not pdf_compilation_available:
+            print(
+                " >> Warning: Initial PDF failed to compile (missing LaTeX packages). "
+                "Skipping content refinement review. Saving .tex as final output."
+            )
+            # Save .tex as final output and return
+            final_tex_path = os.path.join(self.work_dir, "final_refined_paper.tex")
+            with open(final_tex_path, "w", encoding="utf-8") as f:
+                f.write(self.current_tex)
+            final_pdf_output_path = os.path.join(self.work_dir, "final_refined_paper.pdf")
+            # Try one last compile; if it fails, just return the .tex path
+            if not compile_latex(self.work_dir, final_pdf_output_path, "final_refined_paper"):
+                print(" >> Final PDF compilation also failed. Returning .tex only.")
+            return final_pdf_output_path if os.path.exists(final_pdf_output_path) else final_tex_path
 
         v0_screenshots_dir = os.path.join(
             self.work_dir, "pdf_screenshots", "content_refinement", "v0"

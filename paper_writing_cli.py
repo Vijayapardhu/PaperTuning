@@ -19,6 +19,16 @@ import shutil
 from datetime import datetime
 
 
+# Ensure UTF-8 stdout/stderr on Windows (cp1252 default breaks emoji prints).
+if sys.platform == "win32":
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            try:
+                _stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="CLI for generating a single paper from the Paper Orchestra pipeline."
@@ -28,6 +38,12 @@ def main():
         "--raw_materials_dir",
         required=True,
         help="Directory containing the raw materials (e.g. idea and experimental log).",
+    )
+    parser.add_argument(
+        "--resume-session",
+        default=None,
+        help="Session ID (output directory name) to resume. Skips already-completed steps. "
+             "Defaults to --output_dir if not set.",
     )
     parser.add_argument(
         "--output_dir",
@@ -51,12 +67,12 @@ def main():
     )
     parser.add_argument(
         "--writer_model_name",
-        default="gemini-3.1-pro-preview",
+        default="nvidia/nemotron-3-ultra-550b-a55b",
         help="LLM for writer and literature agents.",
     )
     parser.add_argument(
         "--reflection_model_name",
-        default="gemini-3.1-pro-preview",
+        default="nvidia/nemotron-3-ultra-550b-a55b",
         help="LLM for reflection agents.",
     )
     parser.add_argument(
@@ -72,19 +88,31 @@ def main():
     )
     parser.add_argument(
         "--plotting_model_name",
-        default="gemini-3.1-pro-preview",
+        default="nvidia/nemotron-3-ultra-550b-a55b",
         help="LLM for the plotting agent.",
     )
     parser.add_argument(
         "--image_model_name",
         default="gemini-3-pro-image-preview",
-        help="Vision model if required by plotting agent.",
+        help="Vision/image model if required by plotting agent.",
     )
     parser.add_argument(
         "--plotting_max_critic_rounds",
         type=int,
         default=3,
         help="Maximum rounds of self-correction in the plotting agent.",
+    )
+    parser.add_argument(
+        "--plagiarism_threshold",
+        type=float,
+        default=0.25,
+        help="Plagiarism similarity threshold (0.05 to 0.6). Default 0.25.",
+    )
+    parser.add_argument(
+        "--fact_check_threshold",
+        type=float,
+        default=0.5,
+        help="Fact-check confidence threshold (0.05 to 0.95). Default 0.5.",
     )
 
     args = parser.parse_args()
@@ -100,6 +128,10 @@ def main():
 
     if args.output_dir:
         base_dir = args.output_dir
+    elif args.resume_session:
+        base_dir = osp.join(
+            osp.dirname(osp.abspath(__file__)), "demo_logs", args.resume_session
+        )
     else:
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         base_dir = f"./paper_output_{timestamp}"
@@ -107,7 +139,8 @@ def main():
     os.makedirs(base_dir, exist_ok=True)
 
     target_raw_materials = os.path.join(base_dir, "raw_materials")
-    if os.path.abspath(target_raw_materials) != os.path.abspath(args.raw_materials_dir):
+    is_resume = bool(args.resume_session) and os.path.exists(target_raw_materials)
+    if not is_resume and os.path.abspath(target_raw_materials) != os.path.abspath(args.raw_materials_dir):
         if os.path.exists(target_raw_materials):
             shutil.rmtree(target_raw_materials)
         shutil.copytree(args.raw_materials_dir, target_raw_materials)
@@ -153,6 +186,8 @@ def main():
             image_model_name=args.image_model_name,
             research_cutoff=args.research_cutoff,
             plotting_max_critic_rounds=args.plotting_max_critic_rounds,
+            plagiarism_threshold=args.plagiarism_threshold,
+            fact_check_threshold=args.fact_check_threshold,
         )
     else:
         from methods.paper_writer import write_single_paper

@@ -209,3 +209,271 @@ def get_openai_image_part_from_path(image_path: str):
         }
     ]
     return image_content
+
+
+# ---------------------------------------------------------------------------
+# NVIDIA (build.nvidia.com / integrate.api.nvidia.com) OpenAI-compatible backend
+# ---------------------------------------------------------------------------
+
+_nvidia_client = None
+_nvidia_client_lock = threading.Lock()
+
+
+def get_nvidia_client() -> OpenAI:
+    """Returns a shared OpenAI client pointed at the NVIDIA API.
+
+    OpenCode serves NVIDIA models through the NVIDIA integrate API
+    (https://integrate.api.nvidia.com/v1), which is OpenAI-compatible.
+    This mirrors that path so paper-orchestra can use any NVIDIA model
+    (e.g. nvidia/nemotron-3-ultra-550b-a55b) with the stored NVIDIA key.
+
+    Set NVIDIA_API_KEY (and optionally NVIDIA_API_BASE) in the environment or
+    .env file. NVIDIA_API_BASE defaults to https://integrate.api.nvidia.com/v1.
+    """
+    global _nvidia_client
+    if _nvidia_client is None:
+        with _nvidia_client_lock:
+            if _nvidia_client is None:
+                nvidia_api_key = os.environ.get("NVIDIA_API_KEY")
+                if not nvidia_api_key:
+                    raise ValueError(
+                        "NVIDIA_API_KEY must be set to use NVIDIA models."
+                    )
+                nvidia_api_key = nvidia_api_key.strip()
+                nvidia_api_base = os.environ.get(
+                    "NVIDIA_API_BASE", "https://integrate.api.nvidia.com/v1"
+                )
+                _nvidia_client = OpenAI(api_key=nvidia_api_key, base_url=nvidia_api_base)
+    return _nvidia_client
+
+
+def _extract_llm_content(message) -> str:
+    """Best-effort extraction of assistant text.
+
+    Some NVIDIA models (e.g. nemotron) emit their answer in
+    `reasoning_content` with `content` left None, so fall back to that.
+    """
+    content = getattr(message, "content", None)
+    if content:
+        return content
+    reasoning = getattr(message, "reasoning_content", None)
+    if reasoning:
+        return reasoning
+    return ""
+
+
+def call_nvidia_models_with_content(
+    content: list[Any],
+    model_name: str,
+    max_retries: int = 5,
+    base_interval_sec: int = 5,
+    result_parsing_func: callable = parse_openai_json_results,
+    generation_configs: dict = {},
+    check_parsed_response_not_none: bool = True,
+    system_prompt: str = None,
+):
+    raw_response = None
+    parsed_response = None
+    nvidia_client = get_nvidia_client()
+
+    # NVIDIA integrate API is chat/completions (text) only — it rejects
+    # multimodal image_url parts with HTTP 400. Drop image parts so text
+    # (e.g. figure description + caption) still goes through.
+    text_only_content = []
+    for part in content:
+        if isinstance(part, dict) and part.get("type") == "image_url":
+            continue
+        text_only_content.append(part)
+    content = text_only_content
+
+    for attempt in range(max_retries):
+        try:
+            messages = []
+            if system_prompt:
+                messages.append({"role": "system", "content": system_prompt})
+            messages.append({"role": "user", "content": content})
+
+            response = nvidia_client.chat.completions.create(
+                model=model_name,
+                messages=messages,
+                **generation_configs,
+            )
+            raw_response = _extract_llm_content(response.choices[0].message)
+            parsed_response = result_parsing_func(raw_response)
+
+            if check_parsed_response_not_none:
+                assert (
+                    parsed_response is not None
+                ), f"Parsed response is None, Here is the raw response:\n{raw_response}"
+
+            return {
+                "raw_response": raw_response,
+                "parsed_response": parsed_response,
+            }
+
+        except Exception as e:
+            print(
+                f"Warning: NVIDIA API call (model={model_name}) failed on attempt {attempt + 1} of {max_retries}. Error: {e}",
+            )
+
+            if attempt + 1 == max_retries:
+                print(f"Error: All {max_retries} retry attempts failed.")
+                raise e
+
+            delay = base_interval_sec * (2 ** (attempt - 1)) if attempt > 0 else 0
+            print(f"Retrying in {delay} seconds...")
+            if delay > 0:
+                time.sleep(delay)
+
+    print("Error: Exited retry loop unexpectedly.")
+    return {
+        "raw_response": raw_response,
+        "parsed_response": parsed_response,
+    }
+
+
+def call_nvidia_models_with_text_prompt(
+    prompt: str,
+    model_name: str,
+    result_parsing_func: callable = parse_openai_json_results,
+    generation_configs: dict = {},
+    check_parsed_response_not_none: bool = True,
+    max_retries: int = 5,
+    base_interval_sec: int = 5,
+    system_prompt: str = None,
+):
+    return call_nvidia_models_with_content(
+        content=[{"type": "text", "text": prompt}],
+        model_name=model_name,
+        result_parsing_func=result_parsing_func,
+        generation_configs=generation_configs,
+        check_parsed_response_not_none=check_parsed_response_not_none,
+        max_retries=max_retries,
+        base_interval_sec=base_interval_sec,
+        system_prompt=system_prompt,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Tokenharbour (DeepSeek) OpenAI-compatible backend
+# ---------------------------------------------------------------------------
+_tokenharbour_client = None
+_tokenharbour_client_lock = threading.Lock()
+
+
+def get_tokenharbour_client() -> OpenAI:
+    """Returns a shared OpenAI client pointed at the Tokenharbour API.
+
+    Tokenharbour serves DeepSeek models through an OpenAI-compatible endpoint
+    (https://tokenharbor.ai/v1), so paper-orchestra can use models like
+    deepseek-v4.1-flash with the stored TOKENHARBOUR_API_KEY.
+
+    Set TOKENHARBOUR_API_KEY (and optionally TOKENHARBOUR_API_BASE) in the
+    environment or .env file. TOKENHARBOUR_API_BASE defaults to
+    https://tokenharbor.ai/v1.
+    """
+    global _tokenharbour_client
+    if _tokenharbour_client is None:
+        with _tokenharbour_client_lock:
+            if _tokenharbour_client is None:
+                th_api_key = os.environ.get("TOKENHARBOUR_API_KEY")
+                if not th_api_key:
+                    raise ValueError(
+                        "TOKENHARBOUR_API_KEY must be set to use Tokenharbour models."
+                    )
+                th_api_key = th_api_key.strip()
+                th_api_base = os.environ.get(
+                    "TOKENHARBOUR_API_BASE", "https://tokenharbor.ai/v1"
+                )
+                _tokenharbour_client = OpenAI(api_key=th_api_key, base_url=th_api_base)
+    return _tokenharbour_client
+
+
+def call_tokenharbour_models_with_content(
+    content: list[Any],
+    model_name: str,
+    max_retries: int = 5,
+    base_interval_sec: int = 5,
+    result_parsing_func: callable = parse_openai_json_results,
+    generation_configs: dict = {},
+    check_parsed_response_not_none: bool = True,
+    system_prompt: str = None,
+):
+    raw_response = None
+    parsed_response = None
+    th_client = get_tokenharbour_client()
+
+    # Tokenharbour is chat/completions (text) only — drop image parts.
+    text_only_content = []
+    for part in content:
+        if isinstance(part, dict) and part.get("type") == "image_url":
+            continue
+        text_only_content.append(part)
+    content = text_only_content
+
+    for attempt in range(max_retries):
+        try:
+            messages = []
+            if system_prompt:
+                messages.append({"role": "system", "content": system_prompt})
+            messages.append({"role": "user", "content": content})
+
+            response = th_client.chat.completions.create(
+                model=model_name,
+                messages=messages,
+                **generation_configs,
+            )
+            raw_response = response.choices[0].message.content
+            parsed_response = result_parsing_func(raw_response)
+
+            if check_parsed_response_not_none:
+                assert (
+                    parsed_response is not None
+                ), f"Parsed response is None, Here is the raw response:\n{raw_response}"
+
+            return {
+                "raw_response": raw_response,
+                "parsed_response": parsed_response,
+            }
+
+        except Exception as e:
+            print(
+                f"Warning: Tokenharbour API call (model={model_name}) failed on attempt {attempt + 1} of {max_retries}. Error: {e}",
+            )
+
+            if attempt + 1 == max_retries:
+                print(f"Error: All {max_retries} retry attempts failed.")
+                raise e
+
+            delay = base_interval_sec * (2 ** (attempt - 1)) if attempt > 0 else 0
+            print(f"Retrying in {delay} seconds...")
+            if delay > 0:
+                time.sleep(delay)
+
+    print("Error: Exited retry loop unexpectedly.")
+    return {
+        "raw_response": raw_response,
+        "parsed_response": parsed_response,
+    }
+
+
+def call_tokenharbour_models_with_text_prompt(
+    prompt: str,
+    model_name: str,
+    result_parsing_func: callable = parse_openai_json_results,
+    generation_configs: dict = {},
+    check_parsed_response_not_none: bool = True,
+    max_retries: int = 5,
+    base_interval_sec: int = 5,
+    system_prompt: str = None,
+):
+    return call_tokenharbour_models_with_content(
+        content=[{"type": "text", "text": prompt}],
+        model_name=model_name,
+        result_parsing_func=result_parsing_func,
+        generation_configs=generation_configs,
+        check_parsed_response_not_none=check_parsed_response_not_none,
+        max_retries=max_retries,
+        base_interval_sec=base_interval_sec,
+        system_prompt=system_prompt,
+    )

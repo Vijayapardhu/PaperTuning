@@ -1,7 +1,35 @@
+# Generated outputs (not part of source)
+demo_logs/
+*.pdf
+*.png
+*.svg
+*.jpg
+
+# Temporary / test scripts
+_test_legend.py
+verify_checks.py
+
+# Test images
+lion.jpg
+pollinations.jpg
+
+# Streamlit config (keep - not generated output)
+# .streamlit/ is intentionally NOT ignored
+
+# Python
+__pycache__/
 *.pyc
-*.out
+*.pyo
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Local env (contains API keys - keep locally, do not push)
 .env
-*.log
-datasets/*
-paper_output*
-*.zip

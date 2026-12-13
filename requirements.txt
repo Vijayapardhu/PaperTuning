@@ -16,3 +16,6 @@ rich
 streamlit
 thefuzz
 tqdm
+rapidfuzz==3.13.0
+datasketch==2.0.0
+sentence-transformers==5.0.0

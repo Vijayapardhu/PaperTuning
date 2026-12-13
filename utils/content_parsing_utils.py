@@ -37,7 +37,7 @@ def extract_paper_title_from_citation(citation_text: str):
     instruction = extract_title_prompt_template.format(citation_text=citation_text)
     response_dict = call_gemini_with_text_prompt(
         prompt=instruction,
-        model_name="gemini-3-flash-preview",
+        model_name="nvidia/nemotron-3-ultra-550b-a55b",
         check_parsed_response_not_none=False,
     )
     return response_dict["raw_response"].strip()

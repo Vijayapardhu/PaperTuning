@@ -26,6 +26,7 @@ from methods.prompts.literature_review_agent import (
     literature_review_agent_writter_prompt,
 )
 from utils.gemini_utils import call_gemini_with_contents, parse_gemini_latex_results
+from utils.llm_backend_utils import call_llm_with_contents, call_llm_with_text_prompt
 from utils.scholar_utils import s2_title_search
 
 
@@ -69,7 +70,7 @@ class HybridLiteratureAgent:
         latex_template_path: str,
         conference_guidelines_path: str,
         output_dir: str,
-        model_name: str = "gemini-3.1-pro-preview",
+        model_name: str = "nvidia/nemotron-3-ultra-550b-a55b",
         max_workers: int = 5,
     ):
         self.output_dir = output_dir
@@ -461,13 +462,11 @@ class HybridLiteratureAgent:
             {DiscoveryResult.model_json_schema()}
             """
 
-        response_dict = call_gemini_with_contents(
-            model_name="gemini-3-flash-preview",
-            contents=[prompt],
-            generation_configs={
-                "tools": [self.google_search_tool],
-                "temperature": 0.1 if task.get("search_type") == "targeted" else 0.4,
-            },
+        response_dict = call_llm_with_text_prompt(
+            prompt=prompt,
+            model_name=self.model_name,
+            return_json=True,
+            check_parsed_response_not_none=False,
         )
 
         if response_dict["parsed_response"]:
@@ -496,10 +495,10 @@ class HybridLiteratureAgent:
         )
 
         user_prompt = "Generate the LaTeX for Introduction and Related Work sections."
-        response_dict = call_gemini_with_contents(
-            model_name=self.model_name,
+        response_dict = call_llm_with_contents(
             contents=[user_prompt, json.dumps(context_payload)],
-            generation_configs={"system_instruction": writer_system_prompt},
+            model_name=self.model_name,
+            system_prompt=writer_system_prompt,
             result_parsing_func=parse_gemini_latex_results,
         )
         return response_dict["parsed_response"]

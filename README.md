@@ -1,95 +1,161 @@
-# <div align="center">🎻 PaperOrchestra: A Multi-Agent Framework for Automated AI Research Paper Writing</div>
-<div align="center">Yiwen Song<sup>1</sup>, Yale Song<sup>1</sup>, Tomas Pfister<sup>1</sup>, and Jinsung Yoon<sup>1</sup></div>
-<div align="center"><sup>1</sup>Google Cloud AI Research</div>
-<br><br>
+# Paper Orchestra
 
-PaperOrchestra is a multi-agent framework for automated AI research paper writing. It flexibly transforms unconstrained pre-writing materials (ideas and experimental logs) into submission-ready LaTeX manuscripts, including comprehensive literature synthesis and generated visuals, such as plots and conceptual diagrams.
-
-Acting like an orchestrated team of specialized agents, it handles outline generation, literature review, section writing, content refinement, and plotting to close the gap between raw research materials and submission ready papers.
-
-<div align="center">
-  <img src="assets/overview.png" alt="PaperOrchestra Overview" width="90%"/>
-</div>
+A multi-agent framework for automated AI research paper writing. Transforms raw research materials (idea + experimental log) into submission-ready LaTeX manuscripts, with end-to-end NVIDIA model routing, code-generated figures, plagiarism checking, fact verification, checkpoint/resume, and a Streamlit web UI.
 
 ## Key Features
 
-- **Multi-Agent Pipeline**: Orchestrates specialized agents (Outline, Literature Review, Section Writing, Content Refinement, Plotting) for end-to-end paper generation.
-- **Comprehensive Literature Synthesis**: Automatically searches, prioritizes, and integrates relevant literature into the manuscript.
-- **Visuals Generation**: Generates plots and supports the inclusion of conceptual diagrams.
-- **LaTeX Automation**: Produces submission-ready LaTeX manuscripts adhering to target conference templates.
+- **NVIDIA-only LLM routing** — all text/VLM calls route through NVIDIA's integrate API (`integrate.api.nvidia.com/v1`) using `nemotron-3-ultra-550b-a55b` (default). No Google Gemini fallback.
+- **Tokenharbour / DeepSeek support** — `deepseek-v4.1-flash:free` via `https://tokenharbor.ai/v1` (text-only, image parts dropped).
+- **Code-generated figures** — all plots and diagrams are produced through matplotlib code execution (no AI image generation).
+- **Plagiarism check & auto-fix** — verbatim (6-gram), near-copy (word-set Jaccard), and semantic (cosine) similarity detection with LLM rewriting and cite/ref/label/math validation.
+- **Fact check** — verifies citations against retrieved sources and flags technical claims not present in user input.
+- **Checkpoint & resume** — each pipeline step is checkpointed; resume skips completed steps to avoid duplicate API calls.
+- **Session management** — Streamlit UI with multiple named sessions, open/resume existing runs.
+- **LaTeX templates** — CVPR 2025, ICLR 2025, and IEEE Transactions templates supported.
+- **Semantic Scholar enrichment** — citation verification via Semantic Scholar API (sequential at ≤1 req/sec).
+- **Graceful LaTeX compile** — compilation failures are non-fatal; the .tex draft is preserved as final output.
 
 ## Installation
 
-1.  **Environment Setup**: The project relies on a Conda environment named `paper_orchestra`. You can set up a similar environment with Python 3.11 and install the required dependencies.
-    ```bash
-    conda create -n paper_orchestra python=3.11
-    conda activate paper_orchestra
-    pip install -r requirements.txt
-    ```
+```bash
+git clone https://github.com/Vijayapardhu/PaperTuning.git
+cd PaperTuning
+conda create -n paper_orchestra python=3.11
+conda activate paper_orchestra
+pip install -r requirements.txt
+```
 
-2.  **Environment Variables**: Create a `.env` file in the root of the project and add your API keys:
-    ```env
-    # Add keys if you have them, otherwise leave them empty
-    # You need to specify related keys if you want to use the model
-    # For example, if you want to use Gemini models, you need to specify either VERTEX_AI_PROJECT and VERTEX_AI_LOCATION, or GEMINI_API_KEY
-    # If you want to use OpenAI models, you need to specify OPENAI_API_KEY
-    
-    SEMANTIC_SCHOLAR_API_KEY=your_semantic_scholar_api_key
-    OPENAI_API_KEY=your_openai_api_key
-    VERTEX_AI_PROJECT=your_vertex_ai_project
-    VERTEX_AI_LOCATION=your_vertex_ai_location
-    GEMINI_API_KEY=your_gemini_api_key
+## Environment Variables
 
-    # if you want to run demo and send emails to yourself at the end, set these 2 fields as well
-    SMTP_EMAIL=your_email
-    SMTP_PASSWORD=your_password
-    ```
+Create a `.env` file in the project root:
 
-## Dataset
+```env
+# Required: NVIDIA API (all LLM calls route through NVIDIA)
+NVIDIA_API_KEY=your_nvidia_api_key
+NVIDIA_API_BASE=https://integrate.api.nvidia.com/v1
 
-The dataset used for paper generation is **not included** in this code repository. It will be released separately at a later date.
-Once available, you should download the dataset and place it under the `datasets/` directory.
+# Optional: Tokenharbour / DeepSeek (alternative LLM provider)
+TOKENHARBOUR_API_KEY=your_tokenharbour_api_key
+TOKENHARBOUR_API_BASE=https://tokenharbor.ai/v1
+
+# Optional: Semantic Scholar (citation enrichment, 1 req/sec)
+SEMANTIC_SCHOLAR_API_KEY=your_semantic_scholar_api_key
+```
 
 ## Usage
 
-You can run the paper generation pipeline using the provided bash script or directly via the Python CLI.
+### CLI (single run)
 
-### Using the Bash Script
-```bash
-./paper_writing_cli.sh
-```
-
-### Using the Python CLI directly
 ```bash
 python paper_writing_cli.py \
-  --raw_materials_dir /path_to_your_raw_materials/ \
-  --latex_template_dir /path_to_your_latex_template/ \
-  --output_dir /path_to_your_output_folder/ \
-  --use_plotting true
+  --raw_materials_dir demo_logs/run_atp_fr/raw_materials \
+  --output_dir demo_logs/run_atp_fr \
+  --latex_template_dir templates/cvpr2025 \
+  --use_plotting True \
+  --plotting_model_name nvidia/nemotron-3-ultra-550b-a55b \
+  --plagiarism_threshold 0.25 \
+  --fact_check_threshold 0.5
 ```
 
-### Key Arguments
-*   `--raw_materials_dir`: (Required) Directory containing the raw materials (e.g., idea and experimental log).
-*   `--latex_template_dir`: (Required) Directory containing the LaTeX template (e.g., `templates/cvpr2025`).
-*   `--output_dir`: Directory to output the generated paper. If not specified, an automatic folder with a timestamp is created.
-*   `--use_plotting`: Enable the plotting agent workflow to generate figures from code (Default: `False`).
-*   `--writer_model_name`: LLM for writer and literature agents.
-*   `--reflection_model_name`: LLM for reflection agents.
+### Resume a run
 
-### Interactive Demo
+Reuse the same `--output_dir` to resume from checkpoint; completed steps are skipped.
 
-We provide an interactive Streamlit demo for the paper generation pipeline. For instructions on how to run and use it, please refer to the [README.md](frontend/README.md) in the `frontend` directory.
+```bash
+python paper_writing_cli.py \
+  --raw_materials_dir demo_logs/run_atp_fr/raw_materials \
+  --output_dir demo_logs/run_atp_fr \
+  --latex_template_dir templates/cvpr2025 \
+  --use_plotting True
+```
+
+### Streamlit web UI
+
+```bash
+streamlit run frontend/app.py
+# or on Windows: run.bat
+# or on Mac/Linux:  run.sh
+```
+
+Open http://localhost:8501. The UI provides:
+- Paper topic, research idea, experimental log inputs
+- CVPR/ICLR/IEEE template selection
+- Generate figures toggle, plagiarism & fact-check thresholds
+- Session management (new/open/resume runs)
+- Live timeline, plagiarism report, fact-check report, results downloads
+
+## Pipeline Stages
+
+1. **Outline Generation** — paper outline with citation hints
+2. **Literature Review** — Semantic Scholar enrichment + citation verification
+3. **Plotting** — code-generated matplotlib figures (6 figures)
+4. **Section Writing** — full LaTeX draft
+5. **Plagiarism Check** — verbatim/near-copy/semantic detection + LLM auto-fix
+6. **Boilerplate Check** — fails build if pipeline/template boilerplate leaks into output
+7. **Bibliography Deduplication** — removes duplicate references, remaps citation keys
+8. **Number Consistency** — checks abstract/text numbers against table values
+9. **Fact Check** — verifies citations support claims; flags invented details
+10. **Content Refinement** — LaTeX compile + reviewer feedback loop
+11. **Compile** — final PDF (falls back to .tex if LaTeX packages missing)
 
 ## Project Structure
 
-*   `autoraters/`: Contains scripts for automated evaluation.
-*   `methods/`: Core logic for agents and pipeline execution.
-*   `templates/`: LaTeX templates for target conferences, you can add your own template by creating a new subfolder under this directory.
-*   `utils/`: Utility functions for API calls, PDF handling, etc.
+```
+PaperTuning/
+├── README.md
+├── .env                          # API keys (NVIDIA, Tokenharbour, Semantic Scholar)
+├── requirements.txt              # Python dependencies
+├── run.bat / run.sh              # one-command Streamlit launcher
+├── run_atp_fr.bat                # example CLI launcher (ATP-FR paper, NVIDIA)
+├── run_atp_fr_deepseek.bat       # example CLI launcher (ATP-FR paper, DeepSeek)
+├── paper_writing_cli.py          # pipeline entry point
+├── methods/
+│   ├── paper_writer.py
+│   ├── paper_writer_with_plotting.py   # pipeline with plotting + all checks
+│   └── agents/                   # outline, literature, section writing, refinement, plotting
+├── utils/
+│   ├── llm_backend_utils.py      # NVIDIA / Tokenharbour routing + content normalization
+│   ├── openai_utils.py           # NVIDIA / Tokenharbour OpenAI-compatible clients
+│   ├── plagiarism.py             # plagiarism detection + auto-fix
+│   ├── fact_check.py             # fact verification + boilerplate + dedup + number checks
+│   ├── pdf_utils.py              # LaTeX compilation (non-fatal)
+│   ├── paper_banana_utils.py     # code-based figure generation (matplotlib)
+│   ├── scholar_utils.py          # Semantic Scholar enrichment
+│   └── ...
+├── templates/
+│   ├── cvpr2025/                 # CVPR 2025 LaTeX template
+│   ├── iclr2025/                 # ICLR 2025 LaTeX template
+│   └── ieeetransactions2025/     # IEEE Transactions LaTeX template
+├── frontend/
+│   └── app.py                    # Streamlit web UI
+├── tests/
+│   └── test_plagiarism.py        # plagiarism module tests
+└── templates/                    # LaTeX conference templates
+```
+
+## Configuration Values
+
+| Setting | Default |
+|---------|---------|
+| Default text model | `nvidia/nemotron-3-ultra-550b-a55b` |
+| DeepSeek model (Tokenharbour) | `deepseek-v4.1-flash:free` |
+| Plagiarism threshold | `0.25` (range 0.05–0.6) |
+| Fact-check threshold | `0.5` (range 0.05–0.95) |
+| Semantic Scholar rate limit | ≤1 req/sec |
+| NVIDIA API base | `https://integrate.api.nvidia.com/v1` |
+| Tokenharbour API base | `https://tokenharbor.ai/v1` |
+
+## Constraints
+
+- NVIDIA integrate API is chat/completions only — no image generation (`/v1/images/generations` returns 404).
+- All figures are code-generated via matplotlib; no AI image generation.
+- Semantic Scholar calls are sequential at ≤1 req/sec (~500 requests/day anticipated).
+- `NVIDIA_API_KEY` is whitespace-trimmed before use (cmd /c set captures trailing spaces).
+- LaTeX compilation is non-fatal; .tex draft is preserved if PDF fails.
 
 ## Citation
 
-If you find this repo or our paper helpful, please cite it as follows:
+If you use this work, please cite:
 
 ```bibtex
 @article{song2026paperorchestra,
@@ -100,6 +166,6 @@ If you find this repo or our paper helpful, please cite it as follows:
 }
 ```
 
-# Disclaimer
+## Disclaimer
 
-This is not an officially supported Google product.
+This is a modified fork of Google Research's PaperOrchestra. It is not an officially supported Google product.

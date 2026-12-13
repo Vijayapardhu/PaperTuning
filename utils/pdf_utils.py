@@ -128,7 +128,7 @@ Here is the paper text:
 
 
 def extract_reference_from_pdf_text(
-    paper_text: str, model_name: str = "gemini-3.1-pro-preview"
+    paper_text: str, model_name: str = "nvidia/nemotron-3-ultra-550b-a55b"
 ) -> str:
     from utils.llm_backend_utils import call_llm_with_text_prompt
 
@@ -145,7 +145,7 @@ def extract_reference_from_pdf_text(
 
 
 def get_paper_references_from_pdf(
-    pdf_path: str, model_name: str = "gemini-3.1-pro-preview"
+    pdf_path: str, model_name: str = "nvidia/nemotron-3-ultra-550b-a55b"
 ):
     try:
         paper_text = load_paper(pdf_path)
@@ -224,6 +224,8 @@ def compile_latex(cwd, pdf_file, texfile_name="template", timeout=30):
         except Exception:
             rich.print(f"[bold red]Error moving generated PDF to {pdf_file}[/bold red]")
             print(traceback.format_exc())
+            return False
+        return True
     else:
         rich.print(
             f"\n[bold red]❌ PDF Generation Failed (No PDF file produced)[/bold red]"
@@ -248,6 +250,8 @@ def compile_latex(cwd, pdf_file, texfile_name="template", timeout=30):
                     rich.print(f"[dim]{log['stdout'].strip()}[/dim]")
                 if log["stderr"].strip():
                     rich.print(f"[red]{log['stderr'].strip()}[/red]")
+
+        return False
 
 
 def pdf_to_grid_images(pdf_path, output_dir, scale=2.0):

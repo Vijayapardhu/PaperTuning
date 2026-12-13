@@ -17,7 +17,58 @@ import io
 import re
 import os
 import json
+import sys
+import inspect
 import matplotlib.pyplot as plt
+import matplotlib
+import matplotlib.patches
+import matplotlib.patheffects
+
+# matplotlib 3.10+ Legend.__init__ does not accept fontweight/linewidth (those
+# are Text kwarg). LLM-generated plot code sometimes passes them to
+# plt.legend(). Tolerate version-specific kwargs by inspecting the real
+# signature and dropping anything it does not accept, so figures still render
+# instead of aborting the whole run.
+_orig_legend_init = matplotlib.legend.Legend.__init__
+_legend_valid_params = set(inspect.signature(_orig_legend_init).parameters)
+
+
+def _tolerant_legend_init(self, parent, handles, labels, **kwargs):
+    for k in list(kwargs.keys()):
+        if k not in _legend_valid_params:
+            kwargs.pop(k, None)
+    return _orig_legend_init(self, parent, handles, labels, **kwargs)
+
+matplotlib.legend.Legend.__init__ = _tolerant_legend_init
+
+# matplotlib PathPatch.set() does not accept 'dashes' (a Line2D property).
+# LLM-generated code sometimes calls pathpatch.set(dashes=...). Tolerate by
+# inspecting the real signature and dropping unsupported kwargs.
+_orig_patch_set = matplotlib.patches.PathPatch.set
+_patch_valid_params = set(inspect.signature(_orig_patch_set).parameters)
+
+
+def _tolerant_patch_set(self, **kwargs):
+    for k in list(kwargs.keys()):
+        if k not in _patch_valid_params:
+            kwargs.pop(k, None)
+    return _orig_patch_set(self, **kwargs)
+
+
+matplotlib.patches.PathPatch.set = _tolerant_patch_set
+
+# matplotlib Axes.text() does not accept annotate-only kwargs (xytext, xycoords,
+# textcoords, arrowprops, annotation_clip). LLM-generated code often confuses
+# ax.text with ax.annotate. Drop those kwargs so figures still render.
+_orig_text = matplotlib.axes.Axes.text
+
+def _tolerant_text(self, x, y, s, fontdict=None, **kwargs):
+    for _bad in ("xytext", "xycoords", "textcoords", "arrowprops", "annotation_clip"):
+        kwargs.pop(_bad, None)
+    return _orig_text(self, x, y, s, fontdict=fontdict, **kwargs)
+
+matplotlib.axes.Axes.text = _tolerant_text
+
 import json_repair
 from typing import Dict, Any, List, Tuple
 from google.genai import types
@@ -26,6 +77,10 @@ from utils.gemini_utils import (
     call_gemini_with_text_prompt,
     call_gemini_with_contents,
     generate_image_with_gemini,
+)
+from utils.llm_backend_utils import (
+    call_llm_with_contents,
+    call_llm_with_text_prompt,
 )
 
 cur_dir = os.path.dirname(os.path.realpath(__file__))
@@ -196,6 +251,7 @@ Output ONLY the final polished Detailed Description. Do not include any conversa
 # --- VISUALIZER ---
 DIAGRAM_VISUALIZER_AGENT_SYSTEM_PROMPT = """You are an expert scientific diagram illustrator. Generate high-quality scientific diagrams based on user requests."""
 PLOT_VISUALIZER_AGENT_SYSTEM_PROMPT = """You are an expert statistical plot illustrator. Write code to generate high-quality statistical plots based on user requests."""
+DIAGRAM_CODE_SYSTEM_PROMPT = """You are an expert scientific diagram illustrator. Write Python matplotlib code to generate a high-quality, publication-ready scientific diagram based on the user's description. Use only matplotlib patches (FancyBboxPatch, Rectangle, Circle, Arrow, FancyArrowPatch), text, and lines to build flowcharts/architecture diagrams. Do NOT use images, photos, or AI-generated graphics. Set figsize appropriately, use a clean white background, professional fonts/colors, and label all boxes and arrows. Output ONLY a ```python``` code block that, when executed, draws the diagram and leaves the figure open (do NOT call plt.show() or plt.save())."""
 
 # --- CRITIC ---
 DIAGRAM_CRITIC_AGENT_SYSTEM_PROMPT = """
@@ -304,7 +360,39 @@ def execute_plot_code_worker(code_text: str) -> str:
     plt.rcdefaults()
 
     try:
-        exec_globals = {}
+        exec_globals = {"plt": plt, "matplotlib": matplotlib}
+        # matplotlib 3.10+ exposes this as matplotlib.patheffects; generated
+        # code sometimes imports matplotlib.path_effects (old path) or accesses
+        # plt.patheffects. Register aliases so both resolve.
+        if "matplotlib.path_effects" not in sys.modules:
+            sys.modules["matplotlib.path_effects"] = matplotlib.patheffects
+        plt.patheffects = matplotlib.patheffects
+
+        # matplotlib 3.10 removed shrinkA/shrinkB from arrowprops (annotate).
+        # LLM-generated code still passes them. Strip them before delegating.
+        _orig_annotate = matplotlib.axes.Axes.annotate
+
+        def _tolerant_annotate(self, *args, **kwargs):
+            ap = kwargs.get("arrowprops")
+            if isinstance(ap, dict):
+                for _bad in ("shrinkA", "shrinkB"):
+                    ap.pop(_bad, None)
+            return _orig_annotate(self, *args, **kwargs)
+
+        matplotlib.axes.Axes.annotate = _tolerant_annotate
+
+        # matplotlib 3.10 rejects invalid color names (e.g. 'charcoal') with a
+        # ValueError. LLM-generated code sometimes uses them. Patch to_rgba so
+        # invalid colors fall back to a default instead of aborting the figure.
+        _orig_to_rgba = matplotlib.colors.to_rgba
+
+        def _tolerant_to_rgba(c, alpha=1.0):
+            try:
+                return _orig_to_rgba(c, alpha)
+            except (ValueError, TypeError):
+                return _orig_to_rgba("C0", alpha)
+
+        matplotlib.colors.to_rgba = _tolerant_to_rgba
         exec(code_clean, exec_globals)
         if plt.get_fignums():
             buf = io.BytesIO()
@@ -335,7 +423,7 @@ def retrieve_few_shot_examples(
     task_name: str,
     raw_content: str,
     description: str,
-    model_name: str = "gemini-3.1-pro-preview",
+    model_name: str = "nvidia/nemotron-3-ultra-550b-a55b",
 ) -> List[Dict]:
     """
     Retrieves Top-10 relevant examples from PaperBanana reference dataset.
@@ -375,7 +463,7 @@ def retrieve_few_shot_examples(
 
     user_prompt += "Now, based on the Target Input and the Candidate Pool, select the Top 10 most relevant examples."
 
-    response_dict = call_gemini_with_contents(
+    response_dict = call_llm_with_contents(
         contents=[
             types.Part.from_text(text=system_prompt),
             types.Part.from_text(text=user_prompt),
@@ -403,7 +491,7 @@ def generate_figure_caption(
     description: str,
     figure_desc: str,
     base64_image: str = None,
-    model_name: str = "gemini-3.1-pro-preview",
+    model_name: str = "nvidia/nemotron-3-ultra-550b-a55b",
 ) -> str:
     """
     Generates a caption for the figure based on its final description and context.
@@ -439,7 +527,7 @@ def generate_figure_caption(
                 data=base64.b64decode(base64_image), mime_type="image/jpeg"
             ),
         ]
-        response_dict = call_gemini_with_contents(
+        response_dict = call_llm_with_contents(
             contents=contents,
             model_name=model_name,
             result_parsing_func=identity_parse,
@@ -447,7 +535,7 @@ def generate_figure_caption(
             check_parsed_response_not_none=True,
         )
     else:
-        response_dict = call_gemini_with_text_prompt(
+        response_dict = call_llm_with_text_prompt(
             prompt=prompt,
             model_name=model_name,
             result_parsing_func=identity_parse,
@@ -469,7 +557,7 @@ def predict_figure_content(
     raw_content: str,
     description: str,
     examples: List[Dict],
-    model_name: str = "gemini-3.1-pro-preview",
+    model_name: str = "nvidia/nemotron-3-ultra-550b-a55b",
 ) -> str:
     """
     Predicts the detailed figure description using LLM and few-shot examples.
@@ -523,7 +611,7 @@ def predict_figure_content(
 
     contents.append(types.Part.from_text(text=user_prompt))
 
-    response_dict = call_gemini_with_contents(
+    response_dict = call_llm_with_contents(
         contents=contents,
         model_name=model_name,
         result_parsing_func=identity_parse,
@@ -536,7 +624,7 @@ def style_figure_content(
     raw_content: str,
     description: str,
     figure_desc: str,
-    model_name: str = "gemini-3.1-pro-preview",
+    model_name: str = "nvidia/nemotron-3-ultra-550b-a55b",
 ) -> str:
     """
     Refines the basic figure description into a professionally styled description.
@@ -562,7 +650,7 @@ def style_figure_content(
     user_prompt += f"{context_labels[0]}: {raw_content}\n"
     user_prompt += f"{context_labels[1]}: {description}\nYour Output:"
 
-    response_dict = call_gemini_with_contents(
+    response_dict = call_llm_with_contents(
         contents=[
             types.Part.from_text(text=system_prompt),
             types.Part.from_text(text=user_prompt),
@@ -580,7 +668,7 @@ def critique_and_revise_figure(
     figure_desc: str,
     base64_image: str,
     round_idx: int,
-    model_name: str = "gemini-3.1-pro-preview",
+    model_name: str = "nvidia/nemotron-3-ultra-550b-a55b",
 ) -> Tuple[str, str]:
     """
     Critiques the generated figure and provides revised descriptions.
@@ -615,7 +703,7 @@ def critique_and_revise_figure(
     user_prompt = f"\nDetailed Description: {figure_desc}\n{context_labels[0]}: {raw_content}\n{context_labels[1]}: {description}\nYour Output:"
     contents.append(types.Part.from_text(text=user_prompt))
 
-    response_dict = call_gemini_with_contents(
+    response_dict = call_llm_with_contents(
         contents=contents,
         model_name=model_name,
         result_parsing_func=identity_parse,
@@ -643,10 +731,49 @@ def critique_and_revise_figure(
     return revised_description, critic_suggestions
 
 
+def generate_image_with_pollinations(
+    prompt: str,
+    aspect_ratio: str = "16:9",
+) -> str:
+    """
+    Free, no-API-key image generation via Pollinations.ai.
+    Returns a base64-encoded JPEG (same shape as generate_image_with_gemini).
+    Used as a fallback when the Gemini image model is unavailable (no key /
+    free-tier quota exhausted).
+    """
+    import urllib.parse
+    import urllib.request
+
+    if aspect_ratio == "16:9":
+        w, h = 1024, 576
+    elif aspect_ratio == "9:16":
+        w, h = 576, 1024
+    elif aspect_ratio == "1:1":
+        w, h = 1024, 1024
+    elif aspect_ratio == "4:3":
+        w, h = 1024, 768
+    elif aspect_ratio == "3:4":
+        w, h = 768, 1024
+    else:
+        w, h = 1024, 576
+
+    encoded_prompt = urllib.parse.quote(prompt, safe="")
+    url = (
+        f"https://image.pollinations.ai/prompt/{encoded_prompt}"
+        f"?width={w}&height={h}&nologo=true&private=true"
+    )
+    req = urllib.request.Request(
+        url, headers={"User-Agent": "Mozilla/5.0", "Accept": "image/*"}
+    )
+    with urllib.request.urlopen(req, timeout=120) as r:
+        img_bytes = r.read()
+    return base64.b64encode(img_bytes).decode("utf-8")
+
+
 def generate_figure_visuals(
     task_name: str,
     figure_description: str,
-    model_name: str = "gemini-3.1-pro-preview",
+    model_name: str = "nvidia/nemotron-3-ultra-550b-a55b",
     image_model_name: str = "gemini-3-pro-image-preview",
     aspect_ratio: str = "16:9",
 ) -> str:
@@ -659,7 +786,7 @@ def generate_figure_visuals(
             types.Part.from_text(text=PLOT_VISUALIZER_AGENT_SYSTEM_PROMPT),
             types.Part.from_text(text=prompt_text),
         ]
-        response_dict = call_gemini_with_contents(
+        response_dict = call_llm_with_contents(
             contents=contents,
             model_name=model_name,
             result_parsing_func=identity_parse,
@@ -668,14 +795,17 @@ def generate_figure_visuals(
         base64_img = execute_plot_code_worker(code_text)
         return base64_img
     else:
-        # Prompt for diagram image generation
-        prompt_text = f"Render an image based on the following detailed description: {figure_description}\n Note that do not include figure titles in the image. Diagram: "
-
-        return generate_image_with_gemini(
-            model_name=image_model_name,
-            prompt=prompt_text,
-            aspect_ratio=aspect_ratio,
-            generation_configs={
-                "system_instruction": DIAGRAM_VISUALIZER_AGENT_SYSTEM_PROMPT
-            },
+        # Code-based diagram generation (matplotlib patches, no AI image generation).
+        prompt_text = f"Generate a scientific diagram based on the following detailed description: {figure_description}\n Use matplotlib patches/text/lines only (no images or AI-generated graphics). Do not include figure titles inside the diagram. Diagram code:"
+        contents = [
+            types.Part.from_text(text=DIAGRAM_CODE_SYSTEM_PROMPT),
+            types.Part.from_text(text=prompt_text),
+        ]
+        response_dict = call_llm_with_contents(
+            contents=contents,
+            model_name=model_name,
+            result_parsing_func=identity_parse,
         )
+        code_text = response_dict["parsed_response"]
+        base64_img = execute_plot_code_worker(code_text)
+        return base64_img

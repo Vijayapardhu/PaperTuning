@@ -27,6 +27,11 @@ import threading
 import dotenv
 
 from utils.common_utils import get_image_mime_type
+from utils.openai_utils import (
+    call_nvidia_models_with_content,
+    call_nvidia_models_with_text_prompt,
+    parse_openai_json_results,
+)
 
 dot_file = os.path.join(os.path.dirname(__file__), "../.env")
 dotenv.load_dotenv(dot_file)
@@ -169,6 +174,17 @@ def call_gemini_with_contents(
     """
     Calls the Gemini API (text-only) with retry logic and exponential backoff.
     """
+    # NVIDIA models (via OpenCode's NVIDIA API) use the OpenAI-compatible client.
+    if "nvidia" in model_name.lower() or "nemotron" in model_name.lower():
+        return _call_nvidia_with_contents(
+            contents=contents,
+            model_name=model_name,
+            max_retries=max_retries,
+            base_interval_sec=base_interval_sec,
+            result_parsing_func=result_parsing_func,
+            generation_configs=generation_configs,
+            check_parsed_response_not_none=check_parsed_response_not_none,
+        )
 
     raw_response = None
     parsed_response = None
@@ -226,6 +242,77 @@ def call_gemini_with_contents(
     return {"raw_response": raw_response, "parsed_response": parsed_response}
 
 
+def _call_nvidia_with_contents(
+    contents: types.Content,
+    model_name: str,
+    max_retries: int = 5,
+    base_interval_sec: int = 5,
+    result_parsing_func: callable = parse_openai_json_results,
+    generation_configs: dict = {},
+    check_parsed_response_not_none: bool = True,
+):
+    """
+    Route a Gemini-style `contents` (list of types.Part) to the NVIDIA
+    OpenAI-compatible client. Text parts are sent as text, image inline_data as
+    image_url data URIs, and PDF inline_data is extracted to text via pypdf.
+    """
+    import io
+
+    import pypdf
+
+    content_parts = []
+    for part in contents:
+        text = getattr(part, "text", None)
+        if text:
+            content_parts.append({"type": "text", "text": text})
+            continue
+        inline = getattr(part, "inline_data", None)
+        if inline is not None:
+            mime = (getattr(inline, "mime_type", "") or "")
+            data = getattr(inline, "data", None)
+            if data and "pdf" in mime.lower():
+                try:
+                    reader = pypdf.PdfReader(io.BytesIO(data))
+                    extracted = "\n".join(
+                        (page.extract_text() or "") for page in reader.pages
+                    )
+                    content_parts.append(
+                        {"type": "text", "text": "PDF Content:\n" + extracted}
+                    )
+                except Exception:
+                    content_parts.append(
+                        {"type": "text", "text": "[PDF content could not be extracted]"}
+                    )
+            elif data and mime.startswith("image/"):
+                b64 = base64.b64encode(data).decode("utf-8")
+                content_parts.append(
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:{mime};base64,{b64}"},
+                    }
+                )
+            elif data:
+                content_parts.append({"type": "text", "text": f"[attachment: {mime}]"})
+
+    cfg = dict(generation_configs) if generation_configs else {}
+    system_prompt = None
+    if "system_instruction" in cfg:
+        system_prompt = cfg.pop("system_instruction")
+    if "temperature" in cfg:
+        cfg.pop("temperature")
+
+    return call_nvidia_models_with_content(
+        content=content_parts,
+        model_name=model_name,
+        generation_configs=cfg,
+        result_parsing_func=result_parsing_func,
+        check_parsed_response_not_none=check_parsed_response_not_none,
+        max_retries=max_retries,
+        base_interval_sec=base_interval_sec,
+        system_prompt=system_prompt,
+    )
+
+
 def call_gemini_with_text_prompt(
     prompt: str,
     model_name: str,
@@ -235,6 +322,18 @@ def call_gemini_with_text_prompt(
     max_retries: int = 5,
     base_interval_sec: int = 5,
 ):
+    # NVIDIA models (via OpenCode's NVIDIA API) use the OpenAI-compatible client.
+    if "nvidia" in model_name.lower() or "nemotron" in model_name.lower():
+        return call_nvidia_models_with_text_prompt(
+            prompt=prompt,
+            model_name=model_name,
+            result_parsing_func=result_parsing_func,
+            generation_configs=generation_configs,
+            check_parsed_response_not_none=check_parsed_response_not_none,
+            max_retries=max_retries,
+            base_interval_sec=base_interval_sec,
+        )
+
     contents = [types.Part(text=prompt)]
     return call_gemini_with_contents(
         contents=contents,
