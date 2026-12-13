@@ -15,6 +15,12 @@ A multi-agent framework for automated AI research paper writing. Transforms raw 
 - **Semantic Scholar enrichment** — citation verification via Semantic Scholar API (sequential at ≤1 req/sec).
 - **Graceful LaTeX compile** — compilation failures are non-fatal; the .tex draft is preserved as final output.
 
+## Architecture
+
+The pipeline runs end-to-end with checkpoint/resume at every stage:
+
+![Paper Orchestra Architecture](architecture_diagram.png)
+
 ## Installation
 
 ```bash
