@@ -158,11 +158,11 @@ PaperTuning/
 If you use this work, please cite:
 
 ```bibtex
-@article{song2026paperorchestra,
-  title={PaperOrchestra: A Multi-Agent Framework for Automated AI Research Paper Writing},
-  author={Song, Yiwen and Song, Yale and Pfister, Tomas and Yoon, Jinsung},
-  journal={arXiv preprint arXiv:2604.05018},
-  year={2026}
+@misc{pardhu2026paperorchestra,
+  title={Paper Orchestra: Automated Research Paper Writing with NVIDIA Models, Plagiarism Checking, and Fact Verification},
+  author={Pardhu, M Vijaya},
+  year={2026},
+  note={Extended fork of PaperOrchestra with NVIDIA-only LLM routing, code-generated figures, plagiarism check and auto-fix, fact verification, checkpoint/resume, and Streamlit UI}
 }
 ```
 
