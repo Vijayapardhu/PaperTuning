@@ -208,18 +208,9 @@ paper-orchestra/
 - `--target_pages` is a *total* budget (references included) and cannot exceed the template's page limit when one is configured; it is fingerprinted so resume behaves correctly.
 - LaTeX compilation is non-fatal; .tex draft is preserved if PDF fails.
 
-## Citation
-
-If you use this work, please cite:
-
-```bibtex
-@misc{pardhu2026paperorchestra,
-  title={Paper Orchestra: Automated Research Paper Writing with Provider-Routed Models, Code-Executed Figures, and Fact Verification},
-  author={Pardhu, M Vijaya},
-  year={2026},
-  note={Extended fork of PaperOrchestra with provider-routed LLM calls, code-executed figures with numeric guards and AI-watcher fallbacks, dynamic literature exploration caching, plagiarism check and auto-fix, fact verification, checkpoint/resume, and Streamlit + Next.js UIs}
+note={Extended fork of PaperOrchestra with provider-routed LLM calls, code-executed figures with numeric guards and AI-watcher fallbacks, dynamic literature exploration caching, plagiarism check and auto-fix, fact verification, checkpoint/resume, and Streamlit + Next.js UIs}
 }
-```
+
 
 ## Disclaimer
 
