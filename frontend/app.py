@@ -775,8 +775,7 @@ else:
             ]
             if st.session_state["plotting"] == "Yes":
                 cmd += ["--use_plotting", "True",
-                        "--plotting_model_name", st.session_state["model"],
-                        "--image_model_name", "gemini-3-pro-image-preview"]
+                        "--plotting_model_name", st.session_state["model"]]
             cmd += ["--plagiarism_threshold",
                     str(st.session_state["plagiarism_threshold"])]
             cmd += ["--fact_check_threshold",

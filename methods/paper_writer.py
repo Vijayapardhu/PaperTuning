@@ -15,11 +15,13 @@
 import os
 import os.path as osp
 import shutil
+import time
 import traceback
 import json
 import tqdm
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
+from methods import checkpoint as ckpt
 from methods.agents.outline_agent import OutlineAgent
 from methods.agents.literature_review_agent import HybridLiteratureAgent
 from methods.agents.section_writing_agent import SectionWritingAgent
@@ -28,6 +30,65 @@ from methods.agents.content_refinement_agent import ContentRefinementAgent
 from utils.common_utils import (
     create_log_folder,
 )
+
+from methods.events import emit
+from utils.pdf_utils import assert_complete_latex, assert_pdf_artifact, tex_to_docx
+
+
+def _base_fields(
+    provider,
+    idea_file_path,
+    experimental_log_file_path,
+    latex_template_path,
+    guidelines_path,
+    writer_model_name,
+    reflection_model_name,
+    research_cutoff,
+):
+    """Stable fields every step fingerprint depends on.
+
+    Only file *contents* (never paths), model names, provider id, the pipeline
+    version, and the cutoff. No run ids, timestamps, absolute paths, or secrets.
+    """
+    return {
+        "pipeline_version": ckpt.PIPELINE_VERSION,
+        "provider": provider,
+        "idea": _read_text(idea_file_path),
+        "experimental_log": _read_text(experimental_log_file_path),
+        "template": _read_text(latex_template_path),
+        "guidelines": _read_text(guidelines_path),
+        "writer_model": writer_model_name,
+        "reflection_model": reflection_model_name,
+        "research_cutoff": research_cutoff,
+    }
+
+
+def _apply_runtime_length(guidelines_path, target_pages):
+    """Append the per-run total-length requirement to this run's copy of
+    guidelines.md (the template dir itself is never modified). The appended
+    text is inside the fingerprinted guidelines content, so changing
+    target_pages correctly invalidates checkpointed steps on resume.
+    """
+    if not target_pages:
+        return
+    # Idempotent on resume: never append twice (would change the fingerprint
+    # and wrongly invalidate checkpointed steps whose inputs already match).
+    with open(guidelines_path, encoding="utf-8") as f:
+        if "Runtime length requirement (this run)" in f.read():
+            return
+    note = (
+        f"\n\n## Runtime length requirement (this run)\n\n"
+        f"- **Total length: at most {target_pages} pages including references.** "
+        f"The reference list (and appendices, if any) count toward that total: "
+        f"budget the outline and every section so the complete document, "
+        f"bibliography included, fits within {target_pages} pages.\n"
+    )
+    with open(guidelines_path, "a", encoding="utf-8") as f:
+        f.write(note)
+    print(
+        f">> Runtime length requirement appended: <= {target_pages} pages "
+        "including references"
+    )
 
 
 def write_single_paper(
@@ -38,6 +99,8 @@ def write_single_paper(
     writer_model_name: str = "nvidia/nemotron-3-ultra-550b-a55b",
     reflection_model_name: str = "nvidia/nemotron-3-ultra-550b-a55b",
     research_cutoff: str = "2024-11",
+    provider: str | None = None,
+    target_pages: int | None = None,
 ):
     latex_writeup_dir = osp.join(base_dir, "latex_writeup")
     pdf_file = osp.join(base_dir, "final_paper.pdf")
@@ -88,103 +151,293 @@ def write_single_paper(
                 experimental_log_file_path
             ), f"No experimental log file detected at '{experimental_log_file_path}'!"
 
+            _apply_runtime_length(guidelines_path, target_pages)
+
+            # --- Resume: skip steps whose outputs are already on disk ---------
+            checkpoint = ckpt.load_checkpoint(base_dir)
+            # Fingerprint everything a step's result depends on. A step is
+            # skipped only when the inputs are the ones that produced it, so
+            # edited inputs invalidate the recorded work instead of being
+            # silently reused. Steps recorded before fingerprints existed
+            # (no `inputs` key) always re-run.
+            fields = _base_fields(
+                provider,
+                idea_file_path,
+                experimental_log_file_path,
+                latex_template_path,
+                guidelines_path,
+                writer_model_name,
+                reflection_model_name,
+                research_cutoff,
+            )
+            base_fp = ckpt.inputs_fingerprint(fields)
+            print(
+                ">> Resume fingerprint fields: "
+                + json.dumps(fields, sort_keys=True)
+            )
+            already = ckpt.completed_steps(checkpoint)
+            if already:
+                print(
+                    ">> Resuming from checkpoint: already done: "
+                    + ", ".join(sorted(already))
+                )
+
             ###############################################################################################
             # Step 1: Call outline agent
-            outline_agent = OutlineAgent(
-                model_name=writer_model_name, cutoff_date=research_cutoff
-            )
             outline_file_path = osp.join(base_dir, "outline.json")
-            outline_agent.run(
-                idea_file=idea_file_path,
-                experimental_log_file=experimental_log_file_path,
-                latex_template_file=latex_template_path,
-                conference_guidelines_file=guidelines_path,
-                output_filepath=outline_file_path,
-            )
+            outline_fp = base_fp  # the outline has no previous step
+            if not ckpt.step_done(
+                checkpoint,
+                "outline",
+                requires=[outline_file_path],
+                fingerprint=outline_fp,
+            ):
+                ckpt.touch(base_dir, "outline_started")
+                _t0 = time.time()
+                outline_agent = OutlineAgent(
+                    model_name=writer_model_name, cutoff_date=research_cutoff
+                )
+                outline_agent.run(
+                    idea_file=idea_file_path,
+                    experimental_log_file=experimental_log_file_path,
+                    latex_template_file=latex_template_path,
+                    conference_guidelines_file=guidelines_path,
+                    output_filepath=outline_file_path,
+                )
+                ckpt.record_step(
+                    checkpoint,
+                    base_dir,
+                    "outline",
+                    _t0,
+                    [outline_file_path],
+                    fingerprint=outline_fp,
+                )
+                emit(
+                    "outline",
+                    "outline_ready",
+                    "Outline ready.",
+                    {"sections": _outline_sections(outline_file_path)},
+                )
+            else:
+                print(">> Checkpoint: Outline already complete, skipping.")
 
             ###############################################################################################
             # Step 2: Call HybridLiteratureAgent
+            # Literature reads the outline, so its fingerprint chains on
+            # outline.json. If the outline changed, literature re-runs.
             literature_agent_output_dir = osp.join(base_dir, "literature_agent_output")
-            literature_agent = HybridLiteratureAgent(
-                idea_path=idea_file_path,
-                experimental_log_path=experimental_log_file_path,
-                latex_template_path=latex_template_path,
-                conference_guidelines_path=guidelines_path,
-                output_dir=literature_agent_output_dir,
-                model_name=writer_model_name,
-                max_workers=3,
+            lit_outline_v1 = osp.join(literature_agent_output_dir, "outline_v1.json")
+            lit_updated_template = osp.join(
+                literature_agent_output_dir, "updated_template.tex"
             )
-            literature_agent.run(
-                outline_path=outline_file_path,
-                cutoff_date=research_cutoff,
-            )
+            lit_references = osp.join(literature_agent_output_dir, "references.bib")
+            cited_outline_path = osp.join(base_dir, "outline_with_citations.json")
+            lit_fp, _ = ckpt.step_fingerprint(fields, [outline_file_path])
+            if not ckpt.step_done(
+                checkpoint,
+                "literature",
+                requires=[lit_outline_v1, lit_updated_template, lit_references],
+                fingerprint=lit_fp,
+            ):
+                ckpt.touch(base_dir, "literature_started")
+                _t1 = time.time()
+                literature_agent = HybridLiteratureAgent(
+                    idea_path=idea_file_path,
+                    experimental_log_path=experimental_log_file_path,
+                    latex_template_path=latex_template_path,
+                    conference_guidelines_path=guidelines_path,
+                    output_dir=literature_agent_output_dir,
+                    model_name=writer_model_name,
+                    max_workers=3,
+                )
+                literature_agent.run(
+                    outline_path=outline_file_path,
+                    cutoff_date=research_cutoff,
+                )
+                ckpt.record_step(
+                    checkpoint,
+                    base_dir,
+                    "literature",
+                    _t1,
+                    [lit_outline_v1, lit_updated_template, lit_references],
+                    fingerprint=lit_fp,
+                )
+                emit(
+                    "literature",
+                    "papers_found",
+                    "Literature review complete.",
+                    {"count": _paper_count(osp.join(literature_agent_output_dir, "citation_map.json"))},
+                )
+            else:
+                print(">> Checkpoint: Literature already complete, skipping.")
+            shutil.copy(lit_outline_v1, cited_outline_path)
             shutil.copy(
-                osp.join(literature_agent_output_dir, "outline_v1.json"),
-                outline_file_path,
+                lit_updated_template, osp.join(latex_writeup_dir, "template.tex")
             )
-            shutil.copy(
-                osp.join(literature_agent_output_dir, "updated_template.tex"),
-                osp.join(latex_writeup_dir, "template.tex"),
-            )
-            shutil.copy(
-                osp.join(literature_agent_output_dir, "references.bib"),
-                osp.join(latex_writeup_dir, "references.bib"),
-            )
+            shutil.copy(lit_references, osp.join(latex_writeup_dir, "references.bib"))
 
             ###############################################################################################
             # Step 3. Call SectionWritingAgent
+            # Section writing reads the literature outputs, so its fingerprint
+            # chains on them. If literature changed, section writing re-runs.
             citation_map_path = osp.join(
                 literature_agent_output_dir, "citation_map.json"
             )
-            section_writing_agent = SectionWritingAgent(
-                outline_path=outline_file_path,
-                template_path=osp.join(latex_writeup_dir, "template.tex"),
-                idea_path=idea_file_path,
-                experimental_log_path=experimental_log_file_path,
-                citation_map_path=citation_map_path,
-                figures_info_path=osp.join(figures_dir, "info.json"),
-                guidelines_path=guidelines_path,
-                model_name=writer_model_name,
-            )
             raw_draft_tex_path = osp.join(latex_writeup_dir, "raw_draft_paper.tex")
-            section_writing_agent.run(output_path=raw_draft_tex_path)
+            # latex_writeup_dir is recreated from the template at the start of
+            # every attempt, so a completed draft is restored from the checkpoint.
+            draft_tex = ckpt.saved_draft(checkpoint)
+            sec_fp, _ = ckpt.step_fingerprint(
+                fields, [lit_outline_v1, lit_updated_template, lit_references]
+            )
+            section_writing_done = ckpt.step_done(
+                checkpoint, "section_writing", fingerprint=sec_fp
+            )
+            if not section_writing_done or draft_tex is None:
+                ckpt.touch(base_dir, "section_writing_started")
+                _t2 = time.time()
+                section_writing_agent = SectionWritingAgent(
+                    outline_path=cited_outline_path
+                    if osp.exists(cited_outline_path)
+                    else outline_file_path,
+                    template_path=osp.join(latex_writeup_dir, "template.tex"),
+                    idea_path=idea_file_path,
+                    experimental_log_path=experimental_log_file_path,
+                    citation_map_path=citation_map_path,
+                    figures_info_path=osp.join(figures_dir, "info.json"),
+                    guidelines_path=guidelines_path,
+                    model_name=writer_model_name,
+                )
+                section_writing_agent.run(output_path=raw_draft_tex_path)
+                with open(raw_draft_tex_path, "r", encoding="utf-8") as f:
+                    draft_tex = f.read()
+                # Persist the tex content: the output dir is wiped on the next
+                # attempt, so the draft must survive in the checkpoint.
+                ckpt.record_step(
+                    checkpoint,
+                    base_dir,
+                    "section_writing",
+                    _t2,
+                    [raw_draft_tex_path],
+                    extra={"draft": draft_tex},
+                    fingerprint=sec_fp,
+                )
+                emit(
+                    "section_writing",
+                    "section_written",
+                    "Draft sections written.",
+                    {"sections": ["draft"]},
+                )
+            else:
+                print(">> Checkpoint: Section Writing already complete, skipping.")
+                with open(raw_draft_tex_path, "w", encoding="utf-8") as f:
+                    f.write(draft_tex)
 
             ###############################################################################################
             # Step 4: Content Reflection
+            # Refinement reads the draft, so its fingerprint chains on it.
             content_refinement_workdir = os.path.join(
                 base_dir, "content_refinement_workdir"
             )
-            if os.path.exists(content_refinement_workdir):
-                shutil.rmtree(content_refinement_workdir)
-            os.makedirs(content_refinement_workdir, exist_ok=True)
+            content_refinment_agent_output_pdf_path = os.path.join(
+                content_refinement_workdir, "final_refined_paper.pdf"
+            )
+            ref_fp, _ = ckpt.step_fingerprint(fields, [raw_draft_tex_path])
+            if not ckpt.step_done(
+                checkpoint,
+                "content_refinement",
+                requires=[
+                    content_refinment_agent_output_pdf_path,
+                    osp.join(content_refinement_workdir, "final_refined_paper.tex"),
+                ],
+                fingerprint=ref_fp,
+            ):
+                if os.path.exists(content_refinement_workdir):
+                    shutil.rmtree(content_refinement_workdir)
+                os.makedirs(content_refinement_workdir, exist_ok=True)
 
-            shutil.copytree(
-                latex_writeup_dir,
-                content_refinement_workdir,
-                dirs_exist_ok=True,
-            )
+                shutil.copytree(
+                    latex_writeup_dir,
+                    content_refinement_workdir,
+                    dirs_exist_ok=True,
+                )
 
-            content_refinement_agent = ContentRefinementAgent(
-                experimental_log_path=experimental_log_file_path,
-                citation_map_path=citation_map_path,
-                guidelines_path=guidelines_path,
-                model_name=reflection_model_name,
-                max_reflections=3,
-                work_dir=content_refinement_workdir,
-            )
-            content_refinment_agent_output_pdf_path = content_refinement_agent.run(
-                texfile_path=raw_draft_tex_path
-            )
-            assert osp.exists(
-                content_refinment_agent_output_pdf_path
-            ), f"Content Refinement Agent failed to produce final PDF at {content_refinment_agent_output_pdf_path}!"
+                ckpt.touch(base_dir, "content_refinement_started")
+                _t3 = time.time()
+                content_refinement_agent = ContentRefinementAgent(
+                    experimental_log_path=experimental_log_file_path,
+                    citation_map_path=citation_map_path,
+                    guidelines_path=guidelines_path,
+                    model_name=reflection_model_name,
+                    max_reflections=3,
+                    work_dir=content_refinement_workdir,
+                )
+                content_refinment_agent_output_pdf_path = content_refinement_agent.run(
+                    texfile_path=raw_draft_tex_path
+                )
+                assert osp.exists(
+                    content_refinment_agent_output_pdf_path
+                ), f"Content Refinement Agent failed to produce final PDF at {content_refinment_agent_output_pdf_path}!"
+                ckpt.record_step(
+                    checkpoint,
+                    base_dir,
+                    "content_refinement",
+                    _t3,
+                    [content_refinment_agent_output_pdf_path],
+                    fingerprint=ref_fp,
+                )
+            else:
+                print(">> Checkpoint: Content Refinement already complete, skipping.")
 
             final_pdf_path = osp.join(base_dir, "final_paper.pdf")
+            src_path = content_refinment_agent_output_pdf_path
+            final_refined_tex_path = osp.join(
+                content_refinement_workdir, "final_refined_paper.tex"
+            )
+            # Fail fast on a truncated or incomplete refined tex before
+            # registering any artifact. (The real ContentRefinementAgent always
+            # writes this file; generate_paper's final_tex_path() catches a
+            # missing one.)
+            if osp.exists(final_refined_tex_path):
+                assert_complete_latex(
+                    open(final_refined_tex_path, encoding="utf-8").read(),
+                    "write_single_paper final tex",
+                )
             print(
-                f" >> Copying final PDF from  {content_refinment_agent_output_pdf_path} to {final_pdf_path}...\n"
+                f" >> Copying final PDF from  {src_path} to {final_pdf_path}...\n"
+            )
+            assert_pdf_artifact(
+                content_refinment_agent_output_pdf_path, "write_single_paper"
             )
             shutil.copy(content_refinment_agent_output_pdf_path, final_pdf_path)
+            assert_pdf_artifact(final_pdf_path, "write_single_paper final copy")
             print(" >> Final PDF saved to:\n", final_pdf_path)
+
+            # Generate a Word document alongside the PDF (when the refined tex
+            # exists; mocked test refinements may only produce the PDF).
+            if osp.exists(final_refined_tex_path):
+                final_docx_path = osp.join(base_dir, "final_paper.docx")
+                tex_to_docx(final_refined_tex_path, final_docx_path, base_dir=base_dir)
+                print(f" >> Final Word document saved to:\n  {final_docx_path}")
+            # Compile chains on the refined PDF. If refinement changed, compile
+            # re-records (the copy is cheap and the hash check keeps it honest).
+            comp_fp, _ = ckpt.step_fingerprint(
+                fields, [content_refinment_agent_output_pdf_path]
+            )
+            ckpt.record_step(
+                checkpoint,
+                base_dir,
+                "compile",
+                time.time(),
+                [final_pdf_path],
+                fingerprint=comp_fp,
+            )
+            emit(
+                "compile",
+                "compile_succeeded",
+                "Paper compiled.",
+                {"pdf": "final_paper.pdf"},
+            )
 
             succeed = True
             return True
@@ -200,6 +453,81 @@ def write_single_paper(
     return False
 
 
+def _read_text(path: str) -> str:
+    """Input file contents for the resume fingerprint; missing is an error."""
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        return f.read()
+
+
+def _outline_sections(outline_path: str) -> list[str]:
+    """Extract section titles from the outline JSON for the outline_ready event."""
+    try:
+        import json as _json
+
+        with open(outline_path, "r", encoding="utf-8") as f:
+            outline = _json.load(f)
+    except (OSError, ValueError):
+        return []
+    sections: list[str] = []
+    plan = outline.get("intro_related_work_plan", {}) or {}
+    for key in ("introduction_strategy", "related_work_strategy"):
+        for sub in (plan.get(key, {}) or {}).get("subsections", []) or []:
+            title = sub.get("subsection_title")
+            if title:
+                sections.append(title)
+    for sec in outline.get("section_plan", []) or []:
+        title = sec.get("section_title")
+        if title:
+            sections.append(title)
+        for sub in sec.get("subsections", []) or []:
+            title = sub.get("subsection_title")
+            if title:
+                sections.append(title)
+    return sections
+
+
+def _paper_count(citation_map_path: str) -> int:
+    """Count enriched papers from the citation map for the papers_found event."""
+    try:
+        import json as _json
+
+        with open(citation_map_path, "r", encoding="utf-8") as f:
+            data = _json.load(f)
+        return len(data) if isinstance(data, dict) else 0
+    except (OSError, ValueError):
+        return 0
+
+
+def run_fingerprint(
+    idea_file_path: str,
+    experimental_log_file_path: str,
+    latex_template_path: str,
+    guidelines_path: str,
+    writer_model_name: str,
+    reflection_model_name: str,
+    research_cutoff: str,
+    provider: str | None = None,
+) -> str:
+    """Hash of everything the recorded steps depend on.
+
+    Tests and the writer share this function so a seeded checkpoint carries
+    exactly the fingerprint a real run would compute. Returns only the base
+    fingerprint (no previous-step chaining); callers that need chaining should
+    build `_base_fields` and use `ckpt.step_fingerprint` directly.
+    """
+    fields = _base_fields(
+        provider,
+        idea_file_path,
+        experimental_log_file_path,
+        latex_template_path,
+        guidelines_path,
+        writer_model_name,
+        reflection_model_name,
+        research_cutoff,
+    )
+    return ckpt.inputs_fingerprint(fields)
+
+
 def process_paper_task(
     paper,
     output_dir,
@@ -209,8 +537,7 @@ def process_paper_task(
     writer_model_name,
     research_cutoff,
 ):
-    """
-    Worker function to process a single paper.
+    """Worker function to process a single paper.
     Returns a dictionary with results to be handled by the main thread.
     """
     try:

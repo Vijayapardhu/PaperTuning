@@ -18,7 +18,14 @@ import json
 import shutil
 from google.genai import types  # type: ignore
 
-from utils.pdf_utils import compile_latex, load_paper, pdf_to_grid_images
+from utils.pdf_utils import (
+    compile_latex,
+    load_paper,
+    pdf_to_grid_images,
+    assert_complete_latex,
+    assert_pdf_artifact,
+    LatexSourceIncomplete,
+)
 from utils.gemini_utils import (
     call_gemini_with_contents,
     parse_gemini_json_latex_response,
@@ -30,6 +37,7 @@ from autoraters.agent_review import perform_review_agentreview
 from methods.prompts.content_refinement_agent import (
     content_refinement_agent_system_prompt,
 )
+from methods.layout_repair import layout_report_text, parse_overfull, repair_layout
 
 
 class ContentRefinementAgent:
@@ -69,6 +77,7 @@ class ContentRefinementAgent:
 
         self.worklogs = {}
         self.format_worklogs = {}
+        self.layout_reports = []
         self.current_tex = ""
         self.initial_score = 0
         self.current_score = 0
@@ -80,6 +89,91 @@ class ContentRefinementAgent:
         except FileNotFoundError:
             print(f" >> Warning: File not found at {path}")
             return ""
+
+    def _latex_log_tail(self, texfile_name: str, max_chars: int = 2000) -> str:
+        """Last part of pdflatex's .log, for error reporting."""
+        log_path = os.path.join(self.work_dir, f"{texfile_name}.log")
+        text = self._read_file(log_path)
+        return text[-max_chars:] if text else "(no LaTeX log produced)"
+
+    def _scan_layout(self, texfile_name: str, tex: str) -> dict:
+        """Dry-scan a compiled draft's log for layout overflow (no edits)."""
+        log_text = self._read_file(os.path.join(self.work_dir, f"{texfile_name}.log"))
+        _, report = repair_layout(tex, log_text)
+        self.layout_reports.append(report)
+        return report
+
+    def _latest_layout_text(self) -> str:
+        if not self.layout_reports:
+            return layout_report_text({"significant_overfull": [], "repaired_tables": []})
+        return layout_report_text(self.layout_reports[-1])
+
+    def _auto_repair_layout(self, texfile_name: str, tex: str, pdf_path: str) -> str:
+        """Deterministically repair table overflow from the pdflatex log.
+
+        Repairs, recompiles and re-scans (max 2 passes). Returns the tex to
+        adopt; on any compile failure the pre-repair tex is kept.
+        """
+        current = tex
+        for _attempt in range(2):
+            log_text = self._read_file(
+                os.path.join(self.work_dir, f"{texfile_name}.log")
+            )
+            new_tex, report = repair_layout(current, log_text)
+            self.layout_reports.append(report)
+            significant = report.get("significant_overfull") or []
+            repaired = report.get("repaired_tables") or []
+            if repaired:
+                worst = max((o["pt"] for o in significant), default=0.0)
+                print(
+                    f" >> [LayoutRepair] {len(repaired)} table(s) auto-repaired "
+                    f"(worst overflow {worst:.1f}pt); recompiling..."
+                )
+                try:
+                    from methods.pipeline_watcher import get_default_watcher
+
+                    get_default_watcher().record(
+                        "layout_overflow",
+                        f"auto-repaired {len(repaired)} overflowing table(s), worst {worst:.1f}pt",
+                        context={
+                            "stem": texfile_name,
+                            "tables": [
+                                {
+                                    "lines": [t["line_start"], t["line_end"]],
+                                    "before_cm": t["before_total_cm"],
+                                    "after_cm": t["after_total_cm"],
+                                    "budget_cm": t["budget_cm"],
+                                }
+                                for t in repaired
+                            ],
+                        },
+                        action="auto_repaired",
+                        result="recompiling",
+                    )
+                except Exception:
+                    pass
+            elif significant:
+                print(
+                    f" >> [LayoutRepair] {len(significant)} significant overflow(s) "
+                    "not auto-repairable by colspec rewrite; handing to LLM agents "
+                    "via the layout report."
+                )
+            if not report.get("changed") or new_tex == current:
+                break
+            tex_path = os.path.join(self.work_dir, f"{texfile_name}.tex")
+            with open(tex_path, "w", encoding="utf-8") as f:
+                f.write(new_tex)
+            if compile_latex(self.work_dir, pdf_path, texfile_name) and os.path.exists(pdf_path):
+                current = new_tex
+            else:
+                print(
+                    f" >> [LayoutRepair] repaired {texfile_name} failed to compile; "
+                    "keeping pre-repair version."
+                )
+                with open(tex_path, "w", encoding="utf-8") as f:
+                    f.write(current)
+                break
+        return current
 
     def _get_peer_review(self, pdf_path: str, iteration_label: str) -> dict:
         """Helper to call the external reviewer."""
@@ -205,7 +299,9 @@ Respond in JSON format with the following structure:
         2. Refine -> Compile -> Review.
         3. Repeat until score increases or max_reflections reached.
         """
-        self.current_tex = self._read_file(texfile_path)
+        self.current_tex = assert_complete_latex(
+            self._read_file(texfile_path), f"ContentRefinementAgent({texfile_path})"
+        )
         worklog_save_path = os.path.join(
             self.work_dir, "content_refinement_worklog.json"
         )
@@ -228,21 +324,17 @@ Respond in JSON format with the following structure:
         initial_compile_ok = compile_latex(self.work_dir, initial_pdf_path, "initial_draft")
         print(f" >> Initial PDF saved to {initial_pdf_path}")
 
-        pdf_compilation_available = initial_compile_ok and os.path.exists(initial_pdf_path)
-        if not pdf_compilation_available:
-            print(
-                " >> Warning: Initial PDF failed to compile (missing LaTeX packages). "
-                "Skipping content refinement review. Saving .tex as final output."
+        if not (initial_compile_ok and os.path.exists(initial_pdf_path)):
+            raise RuntimeError(
+                "ContentRefinementAgent: the draft does not compile, so no PDF can "
+                f"be produced. LaTeX log tail "
+                f"({os.path.join(self.work_dir, 'initial_draft.log')}):\n"
+                f"{self._latex_log_tail('initial_draft')}"
             )
-            # Save .tex as final output and return
-            final_tex_path = os.path.join(self.work_dir, "final_refined_paper.tex")
-            with open(final_tex_path, "w", encoding="utf-8") as f:
-                f.write(self.current_tex)
-            final_pdf_output_path = os.path.join(self.work_dir, "final_refined_paper.pdf")
-            # Try one last compile; if it fails, just return the .tex path
-            if not compile_latex(self.work_dir, final_pdf_output_path, "final_refined_paper"):
-                print(" >> Final PDF compilation also failed. Returning .tex only.")
-            return final_pdf_output_path if os.path.exists(final_pdf_output_path) else final_tex_path
+
+        self.current_tex = self._auto_repair_layout(
+            "initial_draft", self.current_tex, initial_pdf_path
+        )
 
         v0_screenshots_dir = os.path.join(
             self.work_dir, "pdf_screenshots", "content_refinement", "v0"
@@ -277,6 +369,9 @@ REFLECTION ITERATION {i+1}.
 --- CURRENT REVIEWER FEEDBACK (Score: {self.current_score}) ---
 {json.dumps(current_peer_review, indent=2)}
 
+--- DETERMINISTIC LAYOUT REPORT (pdflatex-log ground truth; fix these too) ---
+{self._latest_layout_text()}
+
 --- CONFERENCE GUIDELINES ---
 {context_files['guidelines']}
 
@@ -293,6 +388,7 @@ INSTRUCTION:
 1. Your goal is to IMPROVE the reviewer score (Current: {self.current_score}).
 2. Address the 'Weaknesses' and 'Questions' in the Reviewer Feedback above.
 3. Output the JSON Worklog first, then the Full Revised LaTeX.
+4. Fix every defect in the Deterministic Layout Report above: no table may overflow the text margin (Overfull \\hbox). Rescale p-column widths to fit \\textwidth, shrink \\tabcolsep, or reduce the table font size; do not shrink text below 7pt.
 """
 
             valid_pdf_for_context = final_valid_pdf_path
@@ -320,6 +416,16 @@ INSTRUCTION:
                 if not new_tex:
                     print(" >> Error: No LaTeX generated.")
                     break
+                try:
+                    new_tex = assert_complete_latex(
+                        new_tex, f"refinement v{i+1}"
+                    )
+                except LatexSourceIncomplete as tex_error:
+                    print(
+                        f" >> Rejected refinement v{i+1}: {tex_error}. "
+                        "Keeping the previous version."
+                    )
+                    continue
 
                 with open(
                     os.path.join(self.work_dir, f"{cur_filename}.tex"),
@@ -336,6 +442,7 @@ INSTRUCTION:
                     continue
 
                 print(f" >> New PDF saved to {cur_pdf_path}")
+                self._scan_layout(cur_filename, new_tex)
 
                 screenshots_dir = os.path.join(
                     self.work_dir, "pdf_screenshots", "content_refinement", f"v{i+1}"
@@ -515,6 +622,9 @@ CRITICAL: You are ONLY allowed to make formatting, layout, and spacing adjustmen
 --- CURRENT FORMATTING FEEDBACK ---
 {json.dumps(formatting_review, indent=2)}
 
+--- DETERMINISTIC LAYOUT REPORT (pdflatex-log ground truth; overrides visual guesses) ---
+{self._latest_layout_text()}
+
 --- CONFERENCE GUIDELINES ---
 {self._read_file(self.guidelines_path)}
 
@@ -539,10 +649,16 @@ block.
                 )
 
                 raw_response = response_dict["raw_response"]
-                if "```latex" in raw_response:
-                    new_tex = raw_response.split("```latex")[1].split("```")[0].strip()
-                else:
-                    new_tex = raw_response.strip()
+                try:
+                    new_tex = assert_complete_latex(
+                        raw_response, f"formatting v{fmt_i+1}"
+                    )
+                except LatexSourceIncomplete as tex_error:
+                    print(
+                        f" >> Rejected formatting v{fmt_i+1}: {tex_error}. "
+                        "Keeping the previous version."
+                    )
+                    continue
 
                 candidate_tex_name = f"formatted_candidate_v{fmt_i+1}"
                 candidate_tex_path = os.path.join(
@@ -559,6 +675,9 @@ block.
 
                 if os.path.exists(candidate_pdf_path):
                     print(f" >> Formatting iteration {fmt_i+1} compiled successfully.")
+                    new_tex = self._auto_repair_layout(
+                        candidate_tex_name, new_tex, candidate_pdf_path
+                    )
                     self.current_tex = new_tex
                     final_valid_pdf_path = candidate_pdf_path
 
@@ -587,17 +706,28 @@ block.
                 print(f" >> Error during formatting iteration: {e}")
                 traceback.print_exc()
 
+        _final_stem = os.path.splitext(os.path.basename(final_valid_pdf_path))[0]
+        self.current_tex = self._auto_repair_layout(
+            _final_stem, self.current_tex, final_valid_pdf_path
+        )
+        with open(
+            os.path.join(self.work_dir, "layout_reports.json"), "w", encoding="utf-8"
+        ) as f:
+            json.dump(self.layout_reports, f, indent=2, default=str)
+
         # Save Final Output
         final_pdf_output_path = os.path.join(self.work_dir, "final_refined_paper.pdf")
         final_tex_path = os.path.join(self.work_dir, "final_refined_paper.tex")
 
+        self.current_tex = assert_complete_latex(
+            self.current_tex, "ContentRefinementAgent final"
+        )
         with open(final_tex_path, "w", encoding="utf-8") as f:
             f.write(self.current_tex)
 
-        if os.path.exists(final_valid_pdf_path):
-            shutil.copy(final_valid_pdf_path, final_pdf_output_path)
-        else:
-            compile_latex(self.work_dir, final_pdf_output_path, "final_refined_paper")
+        assert_pdf_artifact(final_valid_pdf_path, "ContentRefinementAgent final")
+        shutil.copy(final_valid_pdf_path, final_pdf_output_path)
+        assert_pdf_artifact(final_pdf_output_path, "ContentRefinementAgent final copy")
 
         print(
             f" >> Process Complete. Final Score: {self.current_score}, Final PDF at: {final_pdf_output_path}"

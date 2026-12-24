@@ -27,6 +27,8 @@ from utils.gemini_utils import (
 from utils.openai_utils import (
     call_openai_models_with_text_prompt,
     call_openai_models_with_content,
+    call_generic_models_with_text_prompt,
+    call_generic_models_with_content,
     parse_openai_json_results,
     get_openai_image_part_from_path,
     call_nvidia_models_with_text_prompt,
@@ -34,6 +36,7 @@ from utils.openai_utils import (
     call_tokenharbour_models_with_text_prompt,
     call_tokenharbour_models_with_content,
 )
+from utils.llm_env import llm_base_url
 from utils.pdf_utils import load_paper
 
 
@@ -79,6 +82,27 @@ def call_llm_with_text_prompt(
     if generation_configs is None:
         generation_configs = {}
 
+    if llm_base_url():
+        # Provider-driven routing: the orchestrator supplied one OpenAI-compatible
+        # endpoint, so the model name must not select the client *or* the parser
+        # (an OpenAI-shaped reply needs an OpenAI-shaped parser).
+        generic_parser = (
+            result_parsing_func
+            if result_parsing_func is not None
+            else (parse_openai_json_results if return_json else identity_parse)
+        )
+        configs = dict(generation_configs) if generation_configs else {}
+        if system_prompt is None and "system_instruction" in configs:
+            system_prompt = configs.pop("system_instruction")
+        return call_generic_models_with_text_prompt(
+            prompt=prompt,
+            model_name=model_name,
+            generation_configs=configs,
+            result_parsing_func=generic_parser,
+            check_parsed_response_not_none=check_parsed_response_not_none,
+            system_prompt=system_prompt,
+        )
+
     if (
         "gpt" in model_name.lower()
         or "o1" in model_name.lower()
@@ -117,7 +141,7 @@ def call_llm_with_text_prompt(
             system_prompt=system_prompt,
         )
         return response_dict
-    elif "deepseek" in model_name.lower():
+    elif "deepseek" in model_name.lower() or "muse" in model_name.lower() or "mimo" in model_name.lower():
         configs_for_th = dict(generation_configs) if generation_configs else {}
         if system_prompt is None and "system_instruction" in configs_for_th:
             system_prompt = configs_for_th.pop("system_instruction")
@@ -166,6 +190,30 @@ def call_llm_with_images(
     if generation_configs is None:
         generation_configs = {}
 
+    if llm_base_url():
+        # Provider-driven routing (see call_llm_with_text_prompt).
+        generic_parser = (
+            result_parsing_func
+            if result_parsing_func is not None
+            else (parse_openai_json_results if return_json else identity_parse)
+        )
+        configs = dict(generation_configs) if generation_configs else {}
+        if system_prompt is None and "system_instruction" in configs:
+            system_prompt = configs.pop("system_instruction")
+
+        content = [{"type": "text", "text": prompt}]
+        for image_path in images:
+            content.extend(get_openai_image_part_from_path(image_path))
+
+        return call_generic_models_with_content(
+            content=content,
+            model_name=model_name,
+            generation_configs=configs,
+            result_parsing_func=generic_parser,
+            check_parsed_response_not_none=check_parsed_response_not_none,
+            system_prompt=system_prompt,
+        )
+
     if (
         "gpt" in model_name.lower()
         or "o1" in model_name.lower()
@@ -213,7 +261,7 @@ def call_llm_with_images(
             system_prompt=system_prompt,
         )
         return response_dict
-    elif "deepseek" in model_name.lower():
+    elif "deepseek" in model_name.lower() or "muse" in model_name.lower() or "mimo" in model_name.lower():
         configs_for_th = dict(generation_configs) if generation_configs else {}
         if system_prompt is None and "system_instruction" in configs_for_th:
             system_prompt = configs_for_th.pop("system_instruction")
@@ -265,6 +313,26 @@ def call_llm_with_pdf(
         else get_llm_parser(model_name, return_json)
     )
 
+    if llm_base_url():
+        # Provider-driven routing: send the PDF's text, not raw bytes.
+        generic_parser = (
+            result_parsing_func
+            if result_parsing_func is not None
+            else (parse_openai_json_results if return_json else identity_parse)
+        )
+        paper_text = load_paper(pdf_path, min_size=100)
+        full_prompt = f"Paper Content:\n{paper_text}\n\nTask:\n{prompt}"
+        configs = {"temperature": temperature}
+        if system_instruction is not None:
+            configs["system_instruction"] = system_instruction
+        return call_generic_models_with_text_prompt(
+            prompt=full_prompt,
+            model_name=model_name,
+            generation_configs=configs,
+            result_parsing_func=generic_parser,
+            check_parsed_response_not_none=check_parsed_response_not_none,
+        )
+
     if (
         "gpt" in model_name.lower()
         or "o1" in model_name.lower()
@@ -301,7 +369,7 @@ def call_llm_with_pdf(
             check_parsed_response_not_none=check_parsed_response_not_none,
         )
         return response_dict
-    elif "deepseek" in model_name.lower():
+    elif "deepseek" in model_name.lower() or "muse" in model_name.lower() or "mimo" in model_name.lower():
         paper_text = load_paper(pdf_path, min_size=100)
         full_prompt = f"Paper Content:\n{paper_text}\n\nTask:\n{prompt}"
 
@@ -418,7 +486,7 @@ def call_llm_with_contents(
             check_parsed_response_not_none=check_parsed_response_not_none,
             system_prompt=system_prompt,
         )
-    elif "deepseek" in model_name.lower():
+    elif "deepseek" in model_name.lower() or "muse" in model_name.lower() or "mimo" in model_name.lower():
         if "system_instruction" in generation_configs:
             system_prompt = generation_configs.pop("system_instruction")
         if "temperature" in generation_configs:

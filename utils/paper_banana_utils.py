@@ -12,17 +12,31 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import ast
 import base64
 import io
 import re
 import os
 import json
 import sys
+import signal
 import inspect
+import tempfile
+from dataclasses import dataclass, field
 import matplotlib.pyplot as plt
 import matplotlib
 import matplotlib.patches
 import matplotlib.patheffects
+
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from utils.figure_exemplars import exemplar_prompt_block  # noqa: E402
+from utils.figure_qa import format_defects, inspect_figure  # noqa: E402
+from utils.diagram_layout import (  # noqa: E402
+    DiagramSpecError, VenueProfile, render_spec_to_base64,
+)
 
 # matplotlib 3.10+ Legend.__init__ does not accept fontweight/linewidth (those
 # are Text kwarg). LLM-generated plot code sometimes passes them to
@@ -76,7 +90,6 @@ from google.genai import types
 from utils.gemini_utils import (
     call_gemini_with_text_prompt,
     call_gemini_with_contents,
-    generate_image_with_gemini,
 )
 from utils.llm_backend_utils import (
     call_llm_with_contents,
@@ -249,9 +262,85 @@ Output ONLY the final polished Detailed Description. Do not include any conversa
 """
 
 # --- VISUALIZER ---
-DIAGRAM_VISUALIZER_AGENT_SYSTEM_PROMPT = """You are an expert scientific diagram illustrator. Generate high-quality scientific diagrams based on user requests."""
-PLOT_VISUALIZER_AGENT_SYSTEM_PROMPT = """You are an expert statistical plot illustrator. Write code to generate high-quality statistical plots based on user requests."""
-DIAGRAM_CODE_SYSTEM_PROMPT = """You are an expert scientific diagram illustrator. Write Python matplotlib code to generate a high-quality, publication-ready scientific diagram based on the user's description. Use only matplotlib patches (FancyBboxPatch, Rectangle, Circle, Arrow, FancyArrowPatch), text, and lines to build flowcharts/architecture diagrams. Do NOT use images, photos, or AI-generated graphics. Set figsize appropriately, use a clean white background, professional fonts/colors, and label all boxes and arrows. Output ONLY a ```python``` code block that, when executed, draws the diagram and leaves the figure open (do NOT call plt.show() or plt.save())."""
+DIAGRAM_VISUALIZER_AGENT_SYSTEM_PROMPT = """You are an expert scientific diagram illustrator for top-tier AI conferences (NeurIPS, ICML, ICLR, CVPR). Generate publication-ready scientific diagrams with clean layouts, professional color schemes, and clear labels."""
+
+PLOT_VISUALIZER_AGENT_SYSTEM_PROMPT = """You are an expert statistical plot illustrator for top-tier AI conferences. Write Python matplotlib code to generate publication-quality statistical plots with proper styling, labels, legends, and data accuracy."""
+
+PLOT_CODE_SYSTEM_PROMPT = """You are an expert statistical plotting engineer. Write Python matplotlib code that renders a publication data plot in the house style kit `utils.figure_style`, from the user's detailed description and raw data.
+
+REQUIRED IDIOMS - the generated code MUST:
+1. Start with `from utils.figure_style import apply_style, COL_W, DBL_W, SERIES, INK, GRID` plus `import matplotlib.pyplot as plt` and `import numpy as np` (and nothing else).
+2. Call `apply_style()` once, then `fig, ax = plt.subplots(figsize=(COL_W, 2.6))` for a single-column figure (3.5 in wide) or `(DBL_W, 2.8)` for a double-column figure. The figure is placed in the paper at that exact width, so text size in points is its final printed size.
+3. NO in-figure title: never call ax.set_title or fig.suptitle (the LaTeX caption carries the title). Axis labels 7 pt with units; tick labels 6.5 pt.
+4. DATA EXACTNESS: put every data value named in the description into the code as a numeric literal (e.g. values = [43.43, 34.20]); never compute, rescale, round differently, or invent values. Store data in clearly named variables.
+5. Series colours come from SERIES in order (SERIES[0], SERIES[1], ...). Reference/threshold lines: INK dashed, lw=0.6. Markers 3.5-4 pt, line width 1.1. Bars get no hatching; error bars if given in the data use capsize=2, lw=0.6.
+6. Grid: `ax.grid(True, axis="y")` and `ax.set_axisbelow(True)`; hide top/right spines (`ax.spines[["top", "right"]].set_visible(False)`).
+7. Value labels: annotate bars/points with `ax.annotate(fmt, (x, y), xytext=(0, 2), textcoords="offset points", ha="center", va="bottom", fontsize=6)` so they sit clear of the mark; format to the same precision as the data; if crowded, widen the figure or rotate category labels instead of dropping values.
+8. Long category names: rotate 30-45 degrees with ha="right", rotation_mode="anchor"; never shrink tick labels below 6 pt.
+9. Legend only for 2+ series: `ax.legend(frameon=False, fontsize=6)`.
+10. Finish with `plt.tight_layout(pad=0.2)`. Output ONLY the complete ```python``` code block (do NOT call plt.show() or plt.savefig()).
+
+HARD REQUIREMENT: after execution a deterministic layout QA gate measures every rendered text artist against every other text and the canvas; any collision or clipping rejects the code. Keep every label inside the axes, avoid overlapping annotations, and keep the plot within the figure.
+
+Common mistakes to avoid:
+- Never fabricate data values not present in raw data.
+- Never put a title inside the image.
+- Never use emoji or non-ASCII pictographs in labels.
+"""
+
+DIAGRAM_SPEC_SYSTEM_PROMPT = """You are a scientific figure architect. You describe a publication-ready diagram as ONE JSON spec for the pipeline's deterministic diagram engine (utils.diagram_layout). The engine owns all geometry: it picks the canvas width from the venue (single column 3.5 in or double column 7.16 in) and derives canvas height, rows, columns, box sizes and text fitting from the labels. You never give coordinates and never write code.
+
+The house style is professional and restrained: near-black ink on white paper, serif 6 pt labels, semantic pastel fills only, 0.6-0.7 pt strokes, NO in-figure title, NO shadows, gradients, glows or decorative colour. Text is plain ASCII, 1-3 short words per line using "\\n" for deliberate breaks; never write long sentences in a box.
+
+OUTPUT: one valid JSON object only (no prose, no markdown fences).
+
+Common fields
+- "kind": "columns" | "flow" | "sequence" | "stack"
+- Node/segment "role" picks the fill from a small semantic palette: "neutral" (grey: state, storage, generic), "input" (blue: user/input/control), "process" (green: processing, model, evidence), "verify" (amber: check/decision/gate), "external" (red: external service or risk, use sparingly). "paper" (white) is allowed for flow nodes only. Keep to 2-3 roles per diagram; most boxes should share a role.
+- Edge fields: {"from", "to", "label"?, "style": "dashed" for feedback/secondary flow (default solid), "tone": "ink" (default) | "ok" | "warn" | "accent" (only for semantic status, rarely)}.
+
+1) "columns": architecture/framework grid (rendered at the venue full text width)
+{"kind":"columns",
+ "columns":[{"heading":"INPUTS","items":[{"id":"raw","label":"Raw Materials\\n(idea + experimental log)","role":"verify","row":0},{"id":"llm","label":"LLM Models","role":"input","row":1}]},
+            {"heading":"PIPELINE","items":[{"id":"outline","label":"Outline Generation","role":"process","badge":1,"row":0},{"id":"write","label":"Section Writing\\n(LaTeX draft)","role":"process","badge":2,"row":1},{"id":"refine","label":"Content Refinement","role":"input","badge":3,"row":1}]}],
+ "edges":[{"from":"raw","to":"outline"},{"from":"llm","to":"write"},{"from":"outline","to":"write"},{"from":"write","to":"refine"}]}
+- Give every item the same "row" index across columns so related stages line up (0 = top). "badge" is an optional execution-order number drawn as a dark disc (use on the main pipeline column only).
+- Use this for systems, architectures, module stacks, frameworks, comparisons of components across stages. 2-5 columns, 1-6 rows. Edges connect items; edges between adjacent columns route through the corridor, edges between non-adjacent columns route through the bottom margin (use sparingly).
+
+2) "flow": flowchart / pipeline / decision loop
+{"kind":"flow","direction":"TB",
+ "nodes":[{"id":"in","label":"Input Log","role":"input","shape":"box"},
+          {"id":"enc","label":"Encoder","role":"process","shape":"box"},
+          {"id":"ok","label":"Check\\nOK?","role":"verify","shape":"diamond"},
+          {"id":"out","label":"Final Output","role":"process","shape":"box"},
+          {"id":"fix","label":"Repair Loop","role":"neutral","shape":"box"}],
+ "edges":[{"from":"in","to":"enc"},{"from":"enc","to":"ok"},{"from":"ok","to":"out","label":"yes"},{"from":"ok","to":"fix","label":"no"},{"from":"fix","to":"enc","style":"dashed","label":"retry"}]}
+- "shape": "box" (default), "ellipse" (terminal/start/end), "diamond" (decision only, labels must be very short), "store" (data store).
+- "direction": "TB" (default, top-to-bottom stack) or "LR" (left-to-right chain, max 5 ranks). Optional "ranks": [[ids...], ...] overrides automatic layering when parallel branches must share a row. Loops/back-edges are detected automatically and routed down the right corridor (TB) or bottom corridor (LR).
+- Optional "groups": [{"label":"Trainable","members":["enc","fix"]}] draws a dashed cluster around related nodes (TB only; keep groups small).
+- 3-9 nodes is the sweet spot; do not exceed 12. Short edge labels only ("yes", "no", "retry", "x N").
+
+3) "sequence": actor interaction / protocol timeline (rendered at the venue full text width)
+{"kind":"sequence",
+ "actors":[{"id":"u","label":"User","role":"input"},{"id":"ui","label":"Web UI","role":"neutral"},{"id":"o","label":"Orchestrator","role":"process"},{"id":"p","label":"Pipeline","role":"process"}],
+ "messages":[{"from":"u","to":"ui","label":"Submit idea + log"},{"from":"ui","to":"o","label":"Create job"},{"from":"o","to":"p","label":"run pipeline()"},{"from":"p","to":"o","label":"final PDF + gate reports","style":"dashed"}]}
+- 2-6 actors, 3-9 messages in chronological order top to bottom. Messages are numbered automatically.
+
+4) "stack": contiguous composition / grouped components bar
+{"kind":"stack",
+ "segments":[{"label":"Retrieval","role":"input"},{"label":"Planning","role":"neutral"},{"label":"Writing","role":"process"},{"label":"Verification","role":"verify"}],
+ "groups":[{"label":"Writer","from":1,"to":2}]}
+- 2-5 segments, optional groups bracket a contiguous index range ["from","to"].
+
+CHOOSING THE DIAGRAM FROM THE CONTENT AND LENGTH:
+- Pick the kind that matches the figure objective: architecture/system/framework -> "columns"; algorithm/pipeline/loop with decisions -> "flow"; who-talks-to-whom protocol -> "sequence"; composition of a whole into parts -> "stack".
+- Size the content to the figure description: if the description names a few components, include just those; if it names many, group related ones into one box rather than exceeding 12 nodes. Split long labels into 2-4 short "\\n" lines instead of shrinking or crowding. Never invent components not in the description, never add a title, legend, caption, or numeric data, and never describe generated diagrams as real screenshots.
+- Favor fewer, clearer boxes and clean alignment (columns rows, flow ranks) over exhaustiveness.
+
+Reply with the JSON object only."""
+
+# Backwards-compatible name used by earlier callers/tests.
+DIAGRAM_CODE_SYSTEM_PROMPT = DIAGRAM_SPEC_SYSTEM_PROMPT
 
 # --- CRITIC ---
 DIAGRAM_CRITIC_AGENT_SYSTEM_PROMPT = """
@@ -274,6 +363,7 @@ You are also provided with the 'Detailed Description' corresponding to the curre
 2. Presentation
     -   **Clarity & Readability:** Evaluate the overall visual clarity. If the flow is confusing or the layout is cluttered, suggest structural improvements.
     -   **Legend Management:** Be aware that the description&diagram may include a text-based legend explaining color coding. Since this is typically redundant, please excise such descriptions if found.
+    -   **Acceptable imperfections:** Minor cosmetic preferences (exact hues, spacing, box sizes) do NOT require changes when every required component is present, correctly labeled, and readable. Reserve changes for missing or mislabeled components, wrong connections, and unreadable or obscured text.
 
 ** IMPORTANT: **
 Your Description should primarily be modifications based on the original description, rather than rewriting from scratch. If the original description has obvious problems in certain parts that require re-description, your description should be as detailed as possible. Semantically, clearly describe each element and their connections. Formally, include various details such as background, colors, line thickness, icon styles, etc. Remember: vague or unclear specifications will only make the generated figure worse, not better.
@@ -316,6 +406,7 @@ You are also provided with the 'Detailed Description' corresponding to the curre
     -   **Clarity & Readability:** Evaluate the overall visual clarity. If the plot is confusing, cluttered, or hard to interpret, suggest structural improvements (e.g., better axis labeling, clearer legend, appropriate plot type).
     -   **Overlap & Layout:** Check for any overlapping elements that reduce readability, such as text labels being obscured by heavy hatching, grid lines, or other chart elements (e.g., pie chart labels inside dark slices). If overlaps exist, suggest adjusting element positions (e.g., moving labels outside the chart, using leader lines, or adjusting transparency).
     -   **Legend Management:** Be aware that the description&plot may include a text-based legend explaining symbols or colors. Since this is typically redundant in well-designed plots, please excise such descriptions if found.
+    -   **Acceptable imperfections:** Minor cosmetic preferences (exact hues, font choices, generous whitespace, small spacing differences) do NOT require changes when every value is correct and all text is readable. Reserve changes for wrong or missing data, incorrect labels, unreadable or obscured text, and overlaps that hide data.
 
 3. Handling Generation Failures
     -   **Invalid Plot:** If the target plot is missing or replaced by a system notice (e.g., "[SYSTEM NOTICE]"), it means the previous description generated invalid code.
@@ -345,74 +436,541 @@ Provide your response strictly in the following JSON format.
 # ==========================================
 
 
-def execute_plot_code_worker(code_text: str) -> str:
-    """
-    Independent plot code execution worker:
-    1. Extract code
-    2. Execute plotting
-    3. Return JPEG as Base64 string
-    """
-    match = re.search(r"```python(.*?)```", code_text, re.DOTALL)
-    code_clean = match.group(1).strip() if match else code_text.strip()
+def _register_system_fonts():
+    """Register OS emoji/symbol fonts with matplotlib (idempotent).
 
+    Windows ships Segoe UI Symbol/Emoji; Linux may ship Noto Color Emoji.
+    Registering them lets generic symbols render instead of tofu boxes, and
+    the sans-serif stack below deliberately avoids families that are absent
+    on the host (e.g. Helvetica on Windows -> findfont spam).
+    """
+    global _SYSTEM_FONTS_REGISTERED
+    try:
+        _SYSTEM_FONTS_REGISTERED
+        return
+    except NameError:
+        pass
+    try:
+        from matplotlib import font_manager
+        candidates = [
+            r"C:\Windows\Fonts\seguisym.ttf",
+            r"C:\Windows\Fonts\seguiemj.ttf",
+            "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
+        ]
+        for path in candidates:
+            if os.path.exists(path):
+                try:
+                    font_manager.fontManager.addfont(path)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    _SYSTEM_FONTS_REGISTERED = True
+
+
+# Emoji that LLM diagram/plot code loves to sprinkle into labels: DejaVu Sans
+# (matplotlib's workhorse font) has no glyphs for them, producing tofu boxes
+# and warning spam. Map the common ones to plain-text tags, then strip any
+# remaining astral-plane symbols.
+_EMOJI_TEXT_MAP = {
+    "\U0001F9E0": "[AI] ",      # brain
+    "\U0001F4CF": "",           # straight ruler
+    "\U0001F50C": "",           # electric plug
+    "\U0001F5E3": "",           # speaking head
+    "\U0001F4F1": "",           # mobile phone
+    "\U0001F4B0": "",           # money bag
+    "\U0001F50D": "Search: ",   # magnifying glass
+    "\U0001F4CA": "",           # bar chart
+    "\U0001F680": "",           # rocket
+    "\U0001F697": "",           # automobile
+    "\U0001F916": "[bot] ",     # robot
+    "\U0001F399": "",           # microphone
+    "\U0001F310": "",           # globe
+    "\U0001F6E1": "",           # shield
+    "\U0001F512": "",           # lock
+    "\U0001F4BE": "",           # floppy disk
+    "\U0001F5C4": "",           # database
+    "\u2699": "",               # gear
+    "\U0001F517": "",           # link
+    "\u2705": "[OK] ",          # check mark button
+    "\u274C": "[X] ",           # cross mark
+    "\u26A0": "Warning: ",      # warning sign (text presentation form kept simple)
+}
+
+
+def _sanitize_plot_text(code_text: str) -> str:
+    """Replace emoji/symbols that DejaVu Sans cannot render with plain text."""
+    if not code_text:
+        return code_text
+    for emoji, replacement in _EMOJI_TEXT_MAP.items():
+        code_text = code_text.replace(emoji, replacement)
+        code_text = code_text.replace(emoji + "\uFE0F", replacement)
+    cleaned = "".join(
+        ch if ord(ch) < 0x1F000 else "" for ch in code_text
+    )
+    return cleaned
+
+
+@dataclass
+class PlotExecution:
+    """Outcome of executing LLM-written plotting code.
+
+    `error` carries the concrete reason (missing code, rejected import, syntax
+    error, runtime exception) so the caller's repair prompt can quote it
+    instead of guessing.
+    """
+
+    image_b64: str | None
+    error: str | None
+    defects: list = field(default_factory=list)
+
+
+def execute_plot_code_worker(code_text: str) -> PlotExecution:
+    """
+    Independent plot/diagram code execution worker:
+    1. Extract code from markdown block
+    2. Reject disallowed imports/calls
+    3. Validate syntax before execution
+    4. Execute plotting with publication-quality defaults
+    5. Return JPEG (300 DPI) as Base64 string, or the reason it failed
+
+    Runs without any browser or external GUI -- safe for server deployment.
+    """
+    # ---- Step 1: Extract Python code from LLM response ----
+    code_clean = _extract_python_code(code_text)
+    if code_clean:
+        # Emoji in labels render as tofu in DejaVu Sans; make them plain text.
+        code_clean = _sanitize_plot_text(code_clean)
+    if not code_clean:
+        print("No executable Python code found in LLM response.")
+        return PlotExecution(
+            None,
+            "no executable Python code found in the response (the ```python "
+            "block is missing or the generation was cut off)",
+        )
+
+    # ---- Step 2: Pre-execution safety check ----
+    reason = _disallowed_code_reason(code_clean)
+    if reason:
+        print(f"Rejected generated code: {reason}")
+        return PlotExecution(None, f"rejected: {reason}")
+
+    # ---- Step 3: Pre-execution syntax validation ----
+    try:
+        compile(code_clean, "<diagram_code>", "exec")
+    except SyntaxError as se:
+        print(f"Syntax error in generated code: {se}")
+        stripped = _strip_non_code(code_clean)
+        try:
+            compile(stripped, "<diagram_code>", "exec")
+            code_clean = stripped
+        except SyntaxError as se2:
+            print(f"Syntax error persists after repair: {se2}")
+            return PlotExecution(
+                None,
+                f"generated code does not compile: {type(se2).__name__}: {se2} "
+                f"(it is most likely cut off; the last line is "
+                f"{code_clean.rstrip().splitlines()[-1][:120]!r})",
+            )
+
+    # Initialize matplotlib backend BEFORE any plotting code runs
     plt.switch_backend("Agg")
     plt.close("all")
     plt.rcdefaults()
 
+    # Publication-quality defaults. Font stack uses only families actually
+    # present on the host (Helvetica is absent on Windows and caused findfont
+    # spam); Segoe fonts are registered above for symbol coverage.
+    _register_system_fonts()
+    plt.rcParams.update({
+        "font.family": "sans-serif",
+        "font.sans-serif": ["DejaVu Sans", "Arial", "Segoe UI Emoji", "Segoe UI Symbol"],
+        "font.size": 11,
+        "axes.titlesize": 14,
+        "axes.labelsize": 12,
+        "xtick.labelsize": 10,
+        "ytick.labelsize": 10,
+        "legend.fontsize": 10,
+        "figure.dpi": 300,
+        "savefig.dpi": 300,
+        "axes.edgecolor": "#333333",
+        "axes.linewidth": 1.0,
+    })
+
+    # Install tolerant patches for common LLM code mistakes
+    _install_tolerant_patches()
+
+    # ---- Step 4: Execute ----
     try:
-        exec_globals = {"plt": plt, "matplotlib": matplotlib}
-        # matplotlib 3.10+ exposes this as matplotlib.patheffects; generated
-        # code sometimes imports matplotlib.path_effects (old path) or accesses
-        # plt.patheffects. Register aliases so both resolve.
-        if "matplotlib.path_effects" not in sys.modules:
-            sys.modules["matplotlib.path_effects"] = matplotlib.patheffects
-        plt.patheffects = matplotlib.patheffects
-
-        # matplotlib 3.10 removed shrinkA/shrinkB from arrowprops (annotate).
-        # LLM-generated code still passes them. Strip them before delegating.
-        _orig_annotate = matplotlib.axes.Axes.annotate
-
-        def _tolerant_annotate(self, *args, **kwargs):
-            ap = kwargs.get("arrowprops")
-            if isinstance(ap, dict):
-                for _bad in ("shrinkA", "shrinkB"):
-                    ap.pop(_bad, None)
-            return _orig_annotate(self, *args, **kwargs)
-
-        matplotlib.axes.Axes.annotate = _tolerant_annotate
-
-        # matplotlib 3.10 rejects invalid color names (e.g. 'charcoal') with a
-        # ValueError. LLM-generated code sometimes uses them. Patch to_rgba so
-        # invalid colors fall back to a default instead of aborting the figure.
-        _orig_to_rgba = matplotlib.colors.to_rgba
-
-        def _tolerant_to_rgba(c, alpha=1.0):
-            try:
-                return _orig_to_rgba(c, alpha)
-            except (ValueError, TypeError):
-                return _orig_to_rgba("C0", alpha)
-
-        matplotlib.colors.to_rgba = _tolerant_to_rgba
+        exec_globals = {"plt": plt, "matplotlib": matplotlib, "np": __import__("numpy")}
         exec(code_clean, exec_globals)
-        if plt.get_fignums():
-            buf = io.BytesIO()
-            plt.savefig(buf, format="jpeg", bbox_inches="tight", dpi=300)
-            plt.close("all")
-
-            buf.seek(0)
-            img_bytes = buf.read()
-            return base64.b64encode(img_bytes).decode("utf-8")
-        else:
-            return None
-
+        if not plt.get_fignums():
+            return PlotExecution(None, "the code ran but created no figure")
+        defects = []
+        try:
+            defects = inspect_figure(plt.gcf())["defects"]
+        except Exception as qa_err:
+            print(f"Layout QA could not inspect figure: {type(qa_err).__name__}: {qa_err}")
+        result = _save_figure_to_base64()
+        if result is None:
+            return PlotExecution(None, "the figure could not be encoded as PNG")
+        return PlotExecution(result, None, defects)
     except Exception as e:
-        print(f"Error executing plot code: {e}")
+        print(f"Executing plot code failed: {type(e).__name__}: {e}")
+        return PlotExecution(
+            None,
+            f"executing the code raised {type(e).__name__}: {e}",
+        )
+    finally:
+        plt.close("all")
+
+
+def render_fallback_diagram(code_text: str) -> str | None:
+    """Deterministic flow diagram used when every repair round fails.
+
+    Builds the fallback spec from keywords in ``code_text`` and renders it
+    with the shared layout engine (vector-derived PNG/JPEG, no code exec).
+    """
+    try:
+        b64, _spec = render_fallback_diagram_spec(code_text or "")
+        return b64
+    except Exception as fe:
+        print(f"Fallback diagram also failed: {fe}")
         return None
+
+
+_FALLBACK_STOPWORDS = {
+    "the", "and", "for", "with", "from", "that", "this", "into", "over",
+    "using", "based", "figure", "diagram", "shows", "show", "illustrates",
+    "overview", "between", "each", "their", "then", "when", "where", "which",
+    "through", "after", "before", "also", "more", "most", "such", "than",
+    "via", "per", "are", "was", "were", "its", "our", "your", "has", "have",
+    "not", "but", "all", "any", "can", "may", "will", "should", "would",
+}
+
+
+def _fallback_keywords(text: str, limit: int = 3) -> list:
+    words, seen = [], set()
+    for w in re.findall(r"[A-Za-z][A-Za-z0-9-]*", text or ""):
+        clean = w.strip("-")
+        low = clean.lower()
+        if len(low) < 3 or low in _FALLBACK_STOPWORDS or low in seen:
+            continue
+        seen.add(low)
+        words.append(clean.capitalize()[:18])
+        if len(words) >= limit:
+            break
+    return words
+
+
+def render_fallback_diagram_spec(
+    text: str, profile: VenueProfile | None = None
+) -> tuple:
+    """Build a deterministic flow spec from description keywords.
+
+    Returns ``(image_b64, spec)``; always renders (pure engine text/shapes).
+    """
+    from utils.diagram_layout import render_spec_to_base64
+    keys = _fallback_keywords(text, limit=2)
+    if not keys:
+        keys = ["Process"]
+    nodes = [{"id": "in", "label": "Input", "role": "input", "shape": "box"}]
+    edges = []
+    prev = "in"
+    for i, key in enumerate(keys):
+        nid = f"k{i + 1}"
+        nodes.append({"id": nid, "label": key, "role": "process", "shape": "box"})
+        edges.append({"from": prev, "to": nid})
+        prev = nid
+    nodes.append({"id": "out", "label": "Output", "role": "process", "shape": "box"})
+    edges.append({"from": prev, "to": "out"})
+    spec = {"kind": "flow", "direction": "TB", "nodes": nodes, "edges": edges}
+    b64, _defects, _meta = render_spec_to_base64(spec, profile)
+    return b64, spec
+
+
+def _parse_diagram_spec(raw: str) -> dict:
+    """Parse one JSON diagram spec out of an LLM reply."""
+    text = raw or ""
+    fence = re.search(r"```(?:json)?\s*(.*?)```", text, re.S)
+    if fence:
+        text = fence.group(1)
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end <= start:
+        snippet = text.strip().replace("\n", " ")[:160]
+        raise DiagramSpecError(
+            f"reply contains no JSON object (got: {snippet!r})"
+        )
+    chunk = text[start:end + 1]
+    try:
+        obj = json_repair.loads(chunk)
+    except Exception as err:
+        raise DiagramSpecError(f"invalid JSON: {err}") from err
+    if not isinstance(obj, dict):
+        raise DiagramSpecError("diagram spec must be a JSON object")
+    return obj
+
+
+def render_placeholder_image_base64(title: str) -> str:
+    """Last-resort title card image; always renders (pure matplotlib text)."""
+    import textwrap
+
+    plt.switch_backend("Agg")
+    plt.close("all")
+    try:
+        fig, ax = plt.subplots(figsize=(10, 6), dpi=200)
+        fig.patch.set_facecolor("white")
+        ax.set_facecolor("white")
+        ax.axis("off")
+        ax.add_patch(
+            matplotlib.patches.Rectangle(
+                (0.02, 0.02), 0.96, 0.96, fill=False, edgecolor="#2E4057", linewidth=2
+            )
+        )
+        label = " ".join((title or "Figure").split()) or "Figure"
+        wrapped = "\n".join(textwrap.wrap(label, width=62)[:6])
+        ax.text(
+            0.5, 0.58, wrapped, ha="center", va="center", fontsize=17,
+            fontweight="bold", color="#2E4057",
+        )
+        ax.text(
+            0.5, 0.34, "Automated figure generation fallback",
+            ha="center", va="center", fontsize=11, color="#64748B",
+        )
+        buf = io.BytesIO()
+        fig.savefig(buf, format="jpeg", bbox_inches="tight")
+        return base64.b64encode(buf.getvalue()).decode("utf-8")
+    finally:
+        plt.close("all")
+
+
+def _generate_fallback_diagram(original_code_text: str) -> str:
+    """
+    Generate an ultra-simple fallback diagram when the LLM-generated code fails.
+    Extracts keywords from the original code text/description for labels
+    to create a meaningful box-and-arrow flowchart, ensuring something usable
+    is always produced.
+    """
+    # Try to extract keywords from the original code text/description for labels
+    title_words = ["Process", "Flow", "Diagram"]
+    box_labels = ["Input", "Process", "Output"]
+
+    # Try to extract meaningful words from the text
+    text = original_code_text.lower()
+    # Common diagram keywords to look for
+    keywords = [
+        "input", "output", "data", "model", "train", "test", "predict",
+        "extract", "encode", "decode", "feature", "attention", "layer",
+        "network", "pipeline", "stage", "step", "result", "loss",
+        "optimizer", "classifier", "detector", "generator", "discriminator",
+    ]
+    found = []
+    for kw in keywords:
+        if kw in text:
+            found.append(kw.capitalize())
+    if found:
+        # Use found words as box labels (max 3)
+        box_labels = found[:3]
+        if len(found) >= 1:
+            title_words = [found[0] + " Pipeline"]
+        else:
+            title_words = ["Process Flow"]
+
+    fallback_code = r'''
+import matplotlib.pyplot as plt
+import matplotlib.patches as mpatches
+
+fig, ax = plt.subplots(figsize=(10, 6), facecolor="white")
+ax.set_facecolor("white")
+ax.axis("off")
+
+# Simple box-and-arrow fallback
+box_props = dict(boxstyle="round,pad=0.15", facecolor="#E8EEF7", edgecolor="#2E4057", linewidth=1.5)
+arrow_props = dict(arrowstyle="->", mutation_scale=15, color="#2E4057", linewidth=1.5, connectionstyle="arc3,rad=0.0")
+
+# Title box
+ax.add_patch(mpatches.FancyBboxPatch((0.30, 0.62), 0.40, 0.20, **box_props))
+ax.text(0.50, 0.72, "%s", ha="center", va="center", fontsize=13, fontweight="bold", color="#2E4057")
+
+# Middle box
+ax.add_patch(mpatches.FancyBboxPatch((0.30, 0.38), 0.40, 0.20, **box_props))
+ax.text(0.50, 0.48, "%s", ha="center", va="center", fontsize=12, color="#2E4057")
+
+# Output box
+ax.add_patch(mpatches.FancyBboxPatch((0.30, 0.14), 0.40, 0.20, **box_props))
+ax.text(0.50, 0.24, "%s", ha="center", va="center", fontsize=12, color="#2E4057")
+
+# Arrows
+ax.annotate("", xy=(0.50, 0.58), xytext=(0.50, 0.68), arrowprops=arrow_props)
+ax.annotate("", xy=(0.50, 0.34), xytext=(0.50, 0.44), arrowprops=arrow_props)
+
+ax.set_xlim(0, 1)
+ax.set_ylim(0, 1)
+plt.tight_layout()
+'''
+    return fallback_code % tuple(box_labels[:3])
+
+
+def _extract_python_code(code_text: str) -> str:
+    """Extract Python code from LLM response, handling multiple formats."""
+    # Try ```python ... ``` block first
+    match = re.search(r"```python\s*(.*?)\s*```", code_text, re.DOTALL | re.IGNORECASE)
+    if match:
+        return match.group(1).strip()
+    # Try ``` ... ``` block (no language specified)
+    match = re.search(r"```\s*(.*?)\s*```", code_text, re.DOTALL)
+    if match:
+        return match.group(1).strip()
+    # Try to find anything between import and end
+    match = re.search(r"(import matplotlib.*?plt\.(?:tight_layout|show|savefig))", code_text, re.DOTALL)
+    if match:
+        return match.group(1).strip()
+    # Fallback: return stripped text (might contain non-code, but we'll try)
+    stripped = code_text.strip()
+    if "import matplotlib" in stripped or "import numpy" in stripped:
+        return stripped
+    return None
+
+
+def _strip_non_code(text: str) -> str:
+    """Strip leading/trailing non-code text from a code block."""
+    lines = text.split("\n")
+    code_lines = []
+    in_code = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("import ") or stripped.startswith("from "):
+            in_code = True
+        if in_code:
+            code_lines.append(line)
+    return "\n".join(code_lines) if code_lines else text
+
+
+_DISALLOWED_MODULES = {
+    "os",
+    "subprocess",
+    "socket",
+    "urllib",
+    "requests",
+    "shutil",
+    "pathlib",
+    "sys",
+    "importlib",
+}
+_DISALLOWED_CALL_NAMES = {"eval", "exec", "open", "__import__", "compile"}
+
+
+def _disallowed_code_reason(code_text: str) -> str | None:
+    """Why generated code may not be executed, or None if it is safe.
+
+    Inspects the AST instead of the source text: a regex over the source
+    rejected legitimate labels such as "Open (weights) models" because the
+    text contained `open(`, which silently dropped good figures.
+    """
+    try:
+        tree = ast.parse(code_text)
+    except SyntaxError:
+        # Not executable as written; the syntax step reports it with detail.
+        return None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root = alias.name.split(".")[0]
+                if root in _DISALLOWED_MODULES:
+                    return f"imports {alias.name}"
+        elif isinstance(node, ast.ImportFrom):
+            root = (node.module or "").split(".")[0]
+            if root in _DISALLOWED_MODULES:
+                return f"imports from {node.module}"
+        elif isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Name) and func.id in _DISALLOWED_CALL_NAMES:
+                return f"calls {func.id}()"
+    return None
+
+
+def _install_tolerant_patches():
+    """Install tolerant patches for common LLM matplotlib mistakes."""
+    if "matplotlib.path_effects" not in sys.modules:
+        sys.modules["matplotlib.path_effects"] = matplotlib.patheffects
+    plt.patheffects = matplotlib.patheffects
+
+    _orig_annotate = matplotlib.axes.Axes.annotate
+
+    def _tolerant_annotate(self, *args, **kwargs):
+        ap = kwargs.get("arrowprops")
+        if isinstance(ap, dict):
+            for _bad in ("shrinkA", "shrinkB"):
+                ap.pop(_bad, None)
+        return _orig_annotate(self, *args, **kwargs)
+
+    matplotlib.axes.Axes.annotate = _tolerant_annotate
+
+    _orig_to_rgba = matplotlib.colors.to_rgba
+
+    def _tolerant_to_rgba(c, alpha=1.0):
+        try:
+            return _orig_to_rgba(c, alpha)
+        except (ValueError, TypeError):
+            return _orig_to_rgba("C0", alpha)
+
+    matplotlib.colors.to_rgba = _tolerant_to_rgba
+
+    _orig_patch_set = matplotlib.patches.FancyBboxPatch.set
+
+    def _tolerant_patch_set(self, **kwargs):
+        for _bad in ("dash_capstyle", "joinstyle", "capstyle"):
+            kwargs.pop(_bad, None)
+        return _orig_patch_set(self, **kwargs)
+
+    matplotlib.patches.FancyBboxPatch.set = _tolerant_patch_set
+
+    _orig_text_set = matplotlib.text.Text.set
+
+    def _tolerant_text_set(self, **kwargs):
+        for _bad in ("pad", "letterspacing"):
+            kwargs.pop(_bad, None)
+        return _orig_text_set(self, **kwargs)
+
+    matplotlib.text.Text.set = _tolerant_text_set
+
+    _orig_fig_set_constrained = matplotlib.figure.Figure.set_constrained_layout
+
+    def _tolerant_fig_set_constrained(self, **kwargs):
+        kwargs.pop("rect", None)
+        return _orig_fig_set_constrained(self, **kwargs)
+
+    matplotlib.figure.Figure.set_constrained_layout = _tolerant_fig_set_constrained
+
+    _orig_findfont = matplotlib.font_manager.findfont
+
+    def _tolerant_findfont(prop, *args, **kwargs):
+        try:
+            return _orig_findfont(prop, *args, **kwargs)
+        except Exception:
+            from matplotlib.font_manager import FontProperties
+            return _orig_findfont(FontProperties(family="DejaVu Sans"), *args, **kwargs)
+
+    matplotlib.font_manager.findfont = _tolerant_findfont
+
+
+def _save_figure_to_base64() -> str:
+    """Save the current matplotlib figure as JPEG base64 string."""
+    buf = io.BytesIO()
+    plt.savefig(buf, format="jpeg", bbox_inches="tight", dpi=300, facecolor="white")
+    plt.close("all")
+    buf.seek(0)
+    img_bytes = buf.read()
+    # Validate: image must be non-empty and reasonable size
+    if len(img_bytes) < 1000:
+        print("Warning: generated image is suspiciously small (< 1KB).")
+        return None
+    return base64.b64encode(img_bytes).decode("utf-8")
 
 
 def identity_parse(response: str):
     return response
-
 
 # ==========================================
 # FULL PIPELINE AGENT STEPS
@@ -661,6 +1219,10 @@ def style_figure_content(
     return response_dict["parsed_response"].strip()
 
 
+def _is_no_changes(text: str) -> bool:
+    return (text or "").strip().strip('"').lower().rstrip(".") == "no changes needed"
+
+
 def critique_and_revise_figure(
     task_name: str,
     raw_content: str,
@@ -725,7 +1287,8 @@ def critique_and_revise_figure(
     critic_suggestions = eval_result.get("critic_suggestions", "No changes needed.")
     revised_description = eval_result.get("revised_description", "No changes needed.")
 
-    if revised_description.strip() == "No changes needed.":
+    if _is_no_changes(critic_suggestions) or _is_no_changes(revised_description):
+        critic_suggestions = "No changes needed."
         revised_description = figure_desc
 
     return revised_description, critic_suggestions
@@ -770,42 +1333,291 @@ def generate_image_with_pollinations(
     return base64.b64encode(img_bytes).decode("utf-8")
 
 
+_DECIMAL_TOKEN_RE = re.compile(r"\d{1,3}(?:,\d{3})+\.\d+|\d+\.\d+")
+
+
+def _decimal_tokens(text: str) -> list:
+    """Decimal numbers in text, comma-thousands aware ('1,048.6' -> 1048.6)."""
+    values = []
+    for tok in _DECIMAL_TOKEN_RE.findall(text or ""):
+        try:
+            values.append(float(tok.replace(",", "")))
+        except ValueError:
+            continue
+    return values
+
+
+def _expected_decimal_values(description: str, data_context: str) -> list:
+    """Decimal values the figure must show: named in the description AND measured.
+
+    The description also carries layout and styling numbers (figsize 7.2 x 3.6,
+    subplots_adjust 0.07, fontsize 8.5 ...). Requiring those as data literals
+    produced false "missing data values" rejections, so a value only counts as
+    data when it also appears in the measured data the description was built
+    from.
+    """
+    named = set(_decimal_tokens(description))
+    measured = set(_decimal_tokens(data_context))
+    return sorted(named & measured)
+
+
+def _code_numeric_literals(code_text: str) -> list:
+    """All numeric constants appearing in code (after markdown extraction)."""
+    code = _extract_python_code(code_text) or code_text or ""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return []
+    values = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(
+            node.value, (int, float)
+        ) and not isinstance(node.value, bool):
+            values.append(float(node.value))
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            values.extend(_decimal_tokens(node.value))
+    return values
+
+
+def _missing_data_values(
+    description: str, code_text: str, data_context: str, tol: float = 0.011
+) -> list:
+    """Expected data values absent (as literals) from generated plot code.
+
+    Catches the code-level equivalent of image-model hallucination: the LLM
+    writes plausible-looking code but with invented/rounded-away numbers.
+    """
+    literals = _code_numeric_literals(code_text)
+    missing = []
+    for want in _expected_decimal_values(description, data_context):
+        tol_want = max(tol, abs(want) * 0.001)
+        if not any(abs(want - lit) <= tol_want for lit in literals):
+            missing.append(want)
+    return missing
+
+
+def _ask_llm_for_code(system_prompt, prompt_text: str, model_name: str) -> str:
+    contents = [
+        types.Part.from_text(text=system_prompt),
+        types.Part.from_text(text=prompt_text),
+    ]
+    response_dict = call_llm_with_contents(
+        contents=contents,
+        model_name=model_name,
+        result_parsing_func=identity_parse,
+        generation_configs={"temperature": 0.2},
+    )
+    return response_dict["parsed_response"]
+
+
 def generate_figure_visuals(
     task_name: str,
     figure_description: str,
+    data_context: str,
     model_name: str = "nvidia/nemotron-3-ultra-550b-a55b",
-    image_model_name: str = "gemini-3-pro-image-preview",
     aspect_ratio: str = "16:9",
+    venue_profile: VenueProfile | None = None,
 ) -> str:
     """
     Generates the figure based on the task type.
+
+    Code-only paths (matplotlib executed locally; no AI image model):
+    - plot: LLM writes matplotlib code over the exact data values. A numeric
+      guard verifies every measured value the description names appears as a
+      literal in the code, and failures / execution errors are fed back to
+      the LLM for repair rounds instead of silently returning a wrong figure.
+    - diagram: LLM writes a JSON diagram spec; utils.diagram_layout lays it
+      out deterministically (venue width, measured height/rows/fonts) and
+      layout QA defects are fed back for repair rounds.
+    `data_context` is the measured data the figure was derived from (the
+    experimental log); the numeric guard uses it to tell data from styling.
+    Every path returns an image (executed code, deterministic fallback
+    chart/diagram, or a title placeholder) so callers never receive None.
     """
     if task_name == "plot":
-        prompt_text = f"Use python matplotlib to generate a statistical plot based on the following detailed description: {figure_description}\n Only provide the code without any explanations. Code:"
-        contents = [
-            types.Part.from_text(text=PLOT_VISUALIZER_AGENT_SYSTEM_PROMPT),
-            types.Part.from_text(text=prompt_text),
-        ]
-        response_dict = call_llm_with_contents(
-            contents=contents,
-            model_name=model_name,
-            result_parsing_func=identity_parse,
+        base_prompt = (
+            f"Generate Python matplotlib code for a statistical plot in the house style "
+            f"from this detailed description:\n{figure_description}\n\n"
+            f"Requirements:\n"
+            f"- Use the raw data values exactly as described - do NOT fabricate data\n"
+            f"- Put every data value from the description as a numeric literal in the code (e.g. values = [43.43, 34.20]); do NOT compute, rescale, round differently, or invent values\n"
+            f"- Follow the house style kit (utils.figure_style): exact column width (COL_W or DBL_W), serif 7 pt labels, NO in-figure title, SERIES colours, no top/right spines\n"
+            f"- Prevent text collisions: if category labels are long, rotate x-axis tick labels 30-45 degrees or shorten them with a legend; place value annotations above bar tops with a clear offset (annotate with offset points) so they never overlap bars, or other labels; give every category enough horizontal room; always call plt.tight_layout(pad=0.2)\n"
+            f"- Plain ASCII text only; no emoji\n"
+            f"Output ONLY the complete Python code in a ```python``` block."
+            + exemplar_prompt_block("plot", figure_description)
         )
-        code_text = response_dict["parsed_response"]
-        base64_img = execute_plot_code_worker(code_text)
-        return base64_img
+        repair_note = ""
+        # AI watcher: on the final attempt, prefer the executed code's image
+        # (the critic viewer judges it visually); the deterministic fallback
+        # chart is only for code that also fails to execute. Lazy import: the
+        # watcher lives in methods/ and must not create an import cycle.
+        try:
+            from methods.pipeline_watcher import get_default_watcher
+            _watcher = get_default_watcher()
+        except Exception:
+            _watcher = None
+        for attempt in range(3):
+            code_text = _ask_llm_for_code(
+                PLOT_CODE_SYSTEM_PROMPT, base_prompt + repair_note, model_name
+            )
+            missing = _missing_data_values(figure_description, code_text, data_context)
+            if missing and attempt < 2:
+                print(
+                    f"Plot code missing data values {missing}; requesting repair..."
+                )
+                repair_note = (
+                    f"\n\nYour previous code was rejected because these data values "
+                    f"from the description do not appear as numeric literals in it: "
+                    f"{missing}. Rewrite the complete code with every value above "
+                    f"present exactly as written.\nPrevious code:\n{code_text}"
+                )
+                continue
+            execution = execute_plot_code_worker(code_text)
+            if missing:
+                print(
+                    f"WARNING: plot code still missing data values {missing} "
+                    "after repairs; returning the executed code's image "
+                    "(the critic viewer judges the rendered figure)."
+                )
+                if execution.image_b64:
+                    return execution.image_b64
+                if _watcher is not None:
+                    _fb = _watcher.fallback_image_base64(
+                        figure_description, figure_id="plot"
+                    )
+                    if _fb:
+                        print(
+                            "[WATCHER] LLM plot code still missing data "
+                            f"values {missing} after repairs and failed to "
+                            "execute; returning deterministic fallback chart "
+                            "with all described values."
+                        )
+                        return _fb
+            if execution.image_b64 and execution.defects and attempt < 2:
+                print(
+                    f"Plot layout QA failed (attempt {attempt + 1}/3): "
+                    f"{len(execution.defects)} defect(s); requesting repair..."
+                )
+                repair_note = (
+                    "\n\n" + format_defects({"defects": execution.defects})
+                    + f"\nPrevious code:\n{code_text}"
+                )
+                continue
+            if execution.image_b64:
+                if execution.defects:
+                    print(
+                        f"WARNING: plot layout QA still reports "
+                        f"{len(execution.defects)} defect(s) after repairs; "
+                        "returning the rendered figure."
+                    )
+                return execution.image_b64
+            print(
+                f"Plot code execution failed (attempt {attempt + 1}/3): "
+                f"{execution.error}; requesting repair..."
+            )
+            repair_note = (
+                "\n\nYour previous code failed to execute. Fix every error and "
+                f"rewrite the complete code.\nError: {execution.error}\n"
+                f"Previous code:\n{code_text}"
+            )
+        print(
+            "[WATCHER] Plot code failed after all repairs; "
+            "using deterministic fallback chart."
+        )
+        if _watcher is not None:
+            _fb = _watcher.fallback_image_base64(
+                figure_description, figure_id="plot"
+            )
+            if _fb:
+                return _fb
+        try:
+            from methods.pipeline_watcher import (
+                expected_values_in_order,
+                render_values_chart_jpeg_base64,
+            )
+
+            _vals = expected_values_in_order(figure_description)
+            if _vals:
+                return render_values_chart_jpeg_base64(
+                    _vals, title="Data values (pipeline fallback)"
+                )
+        except Exception:
+            pass
+        return render_placeholder_image_base64(figure_description)
     else:
-        # Code-based diagram generation (matplotlib patches, no AI image generation).
-        prompt_text = f"Generate a scientific diagram based on the following detailed description: {figure_description}\n Use matplotlib patches/text/lines only (no images or AI-generated graphics). Do not include figure titles inside the diagram. Diagram code:"
-        contents = [
-            types.Part.from_text(text=DIAGRAM_CODE_SYSTEM_PROMPT),
-            types.Part.from_text(text=prompt_text),
-        ]
-        response_dict = call_llm_with_contents(
-            contents=contents,
-            model_name=model_name,
-            result_parsing_func=identity_parse,
+        # Spec-driven diagram path: the LLM returns a JSON spec (nodes,
+        # roles, edges) and utils.diagram_layout owns all geometry, so the
+        # canvas width/height/rows/fonts follow the content and venue.
+        profile = venue_profile or VenueProfile()
+        base_prompt = (
+            f"Design a publication-ready diagram as a JSON spec for this figure:\n"
+            f"{figure_description}\n\n"
+            f"Venue: {'two-column' if profile.two_column else 'single-column'} "
+            f"paper (single column {profile.column_width:.2f} in, full text "
+            f"width {profile.text_width:.2f} in).\n"
+            f"Use only the house roles/fills/shapes described in the system "
+            f"prompt; short labels (1-3 words per line, use \\n for line "
+            f"breaks); no title, no legend, no coordinates."
         )
-        code_text = response_dict["parsed_response"]
-        base64_img = execute_plot_code_worker(code_text)
-        return base64_img
+        repair_note = ""
+        last_raw = ""
+        for attempt in range(3):
+            raw = _ask_llm_for_code(
+                DIAGRAM_SPEC_SYSTEM_PROMPT, base_prompt + repair_note,
+                model_name,
+            )
+            last_raw = raw
+            try:
+                spec = _parse_diagram_spec(raw)
+                image_b64, defects, meta = render_spec_to_base64(
+                    spec, profile
+                )
+            except (ValueError, DiagramSpecError) as err:
+                print(
+                    f"Diagram spec invalid (attempt {attempt + 1}/3): "
+                    f"{type(err).__name__}: {err}; requesting repair..."
+                )
+                repair_note = (
+                    "\n\nYour previous reply could not be rendered: "
+                    f"{err}\nReturn a corrected JSON spec. Previous "
+                    f"reply:\n{raw}"
+                )
+                continue
+            if defects and attempt < 2:
+                print(
+                    f"Diagram layout QA failed (attempt {attempt + 1}/3): "
+                    f"{len(defects)} defect(s); requesting repair..."
+                )
+                repair_note = (
+                    "\n\n" + format_defects({"defects": defects})
+                    + "\nThe engine lays out your spec deterministically; "
+                    "fix the content (shorter labels / split a box / fewer "
+                    "nodes in a rank / remove an edge) so the layout clears "
+                    f"the defect.\nPrevious spec:\n{raw}"
+                )
+                continue
+            if defects:
+                print(
+                    f"WARNING: diagram layout QA still reports {len(defects)} "
+                    "defect(s) after repairs; returning the rendered figure."
+                )
+            print(
+                f"[DIAGRAM] kind={meta['kind']} canvas="
+                f"{meta['width_in']}x{meta['height_in']}in "
+                f"texts={meta['texts']} boxes={meta['boxes']} "
+                f"defects={len(defects)}"
+            )
+            return image_b64
+        print(
+            "Diagram spec still invalid after 3 rounds; rendering the "
+            "deterministic fallback diagram from the description."
+        )
+        fb_b64, fb_spec = render_fallback_diagram_spec(
+            figure_description, profile
+        )
+        print(
+            f"[DIAGRAM] fallback kind={fb_spec['kind']} "
+            f"nodes={len(fb_spec.get('nodes', []))}"
+        )
+        return fb_b64

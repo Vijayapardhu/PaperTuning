@@ -33,3 +33,15 @@ Thumbs.db
 
 # Local env (contains API keys - keep locally, do not push)
 .env
+
+# PlantUML engine for the sequence diagram (download plantuml.jar from
+# https://github.com/plantuml/plantuml/releases into tools/)
+tools/plantuml.jar
+
+# Web service (Next.js)
+web/node_modules/
+web/.next/
+web/coverage/
+web/*.tsbuildinfo
+web/.env*
+!web/.env.example

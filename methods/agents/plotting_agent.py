@@ -25,15 +25,46 @@ from utils.paper_banana_utils import (
     generate_figure_visuals,
     critique_and_revise_figure,
     generate_figure_caption,
+    render_fallback_diagram,
+    render_placeholder_image_base64,
 )
+
+
+def _fallback_image_for(description: str, title: str, task_name: str) -> str:
+    try:
+        from methods.pipeline_watcher import (
+            expected_values_in_order,
+            get_default_watcher,
+            render_values_chart_jpeg_base64,
+        )
+
+        if task_name == "diagram":
+            img = render_fallback_diagram(description)
+            if img:
+                return img
+        watcher = get_default_watcher()
+        if watcher is not None:
+            img = watcher.fallback_image_base64(
+                description, figure_id=title or "figure"
+            )
+            if img:
+                return img
+        values = expected_values_in_order(description)
+        if values:
+            return render_values_chart_jpeg_base64(
+                values, title=title or "Data values"
+            )
+    except Exception:
+        pass
+    return render_placeholder_image_base64(title or description)
 
 
 def process_single_figure(
     fig_plan,
     raw_materials_dir,
     model_name="nvidia/nemotron-3-ultra-550b-a55b",
-    image_model_name="gemini-3-pro-image-preview",
     max_critic_rounds=3,
+    venue_profile=None,
 ):
     print(f"Processing figure: {fig_plan.get('figure_id', 'Unknown')}")
     title = fig_plan.get("title", "")
@@ -104,15 +135,26 @@ def process_single_figure(
 
     # 4. Initial Generation
     print(
-        f"[{fig_plan.get('figure_id', 'Unknown')}] Generating initial visual with aspect ratio {aspect_ratio}..."
+        f"[{fig_plan.get('figure_id', 'Unknown')}] Generating visual via code execution "
+        f"(provider model={model_name}, aspect ratio {aspect_ratio})..."
     )
-    base64_img = generate_figure_visuals(
-        task_name=task_name,
-        figure_description=styled_figure_desc,
-        model_name=model_name,
-        image_model_name=image_model_name,
-        aspect_ratio=aspect_ratio,
-    )
+    try:
+        base64_img = generate_figure_visuals(
+            task_name=task_name,
+            figure_description=styled_figure_desc,
+            data_context=raw_content,
+            model_name=model_name,
+            aspect_ratio=aspect_ratio,
+            venue_profile=venue_profile,
+        )
+    except Exception as e:
+        print(
+            f"[ERROR] Initial generation failed for {fig_plan.get('figure_id')}: "
+            f"{type(e).__name__}: {e}"
+        )
+        base64_img = None
+    if not base64_img:
+        base64_img = _fallback_image_for(styled_figure_desc, title, task_name)
 
     current_description = styled_figure_desc
     current_img = base64_img
@@ -142,7 +184,7 @@ def process_single_figure(
                 }
             )
 
-            if suggestions.strip() == "No changes needed.":
+            if suggestions.strip().strip('"').lower().rstrip(".") == "no changes needed":
                 print(
                     f"[{fig_plan.get('figure_id', 'Unknown')}] Critic round {round_idx + 1}: No changes needed. Finishing refinement."
                 )
@@ -152,13 +194,21 @@ def process_single_figure(
                 f"[{fig_plan.get('figure_id', 'Unknown')}] Critic round {round_idx + 1}: Changes needed. Re-generating based on suggestions..."
             )
             current_description = revised_desc
-            new_img = generate_figure_visuals(
-                task_name=task_name,
-                figure_description=current_description,
-                model_name=model_name,
-                image_model_name=image_model_name,
-                aspect_ratio=aspect_ratio,
-            )
+            try:
+                new_img = generate_figure_visuals(
+                    task_name=task_name,
+                    figure_description=current_description,
+                    data_context=raw_content,
+                    model_name=model_name,
+                    aspect_ratio=aspect_ratio,
+                    venue_profile=venue_profile,
+                )
+            except Exception as e:
+                print(
+                    f"[ERROR] Regeneration failed for {fig_plan.get('figure_id')}: "
+                    f"{type(e).__name__}: {e}"
+                )
+                new_img = None
 
             if new_img:
                 current_img = new_img
@@ -168,15 +218,27 @@ def process_single_figure(
             )
             break
 
+    if not current_img:
+        current_img = _fallback_image_for(current_description, title, task_name)
+
     print(f"[{fig_plan.get('figure_id', 'Unknown')}] Generating caption...")
-    caption = generate_figure_caption(
-        task_name=task_name,
-        raw_content=raw_content,
-        description=visual_intent,
-        figure_desc=current_description,
-        base64_image=current_img,
-        model_name=model_name,
-    )
+    try:
+        caption = generate_figure_caption(
+            task_name=task_name,
+            raw_content=raw_content,
+            description=visual_intent,
+            figure_desc=current_description,
+            base64_image=current_img,
+            model_name=model_name,
+        )
+    except Exception as e:
+        print(
+            f"[ERROR] Caption generation failed for {fig_plan.get('figure_id')}: "
+            f"{type(e).__name__}: {e}"
+        )
+        caption = ""
+    if not (caption or "").strip():
+        caption = title.strip() or (objective.split(".")[0].strip()[:200] if objective else "Figure")
 
     clean_description = current_description
     if "Detailed Description:" in clean_description:
@@ -205,12 +267,12 @@ class PlottingAgent:
     def __init__(
         self,
         model_name: str = "nvidia/nemotron-3-ultra-550b-a55b",
-        image_model_name: str = "gemini-3-pro-image-preview",
         max_critic_rounds: int = 3,
+        venue_profile=None,
     ):
         self.model_name = model_name
-        self.image_model_name = image_model_name
         self.max_critic_rounds = max_critic_rounds
+        self.venue_profile = venue_profile
 
     def run(
         self,
@@ -231,8 +293,8 @@ class PlottingAgent:
                     plan,
                     raw_materials_dir,
                     self.model_name,
-                    self.image_model_name,
                     self.max_critic_rounds,
+                    venue_profile=self.venue_profile,
                 ): plan
                 for plan in plotting_plan
             }
@@ -242,10 +304,63 @@ class PlottingAgent:
                     results.append(res)
                 except Exception as e:
                     plan = futures[future]
-                    import traceback
+                    print(
+                        f"[ERROR] Failed processing {plan.get('figure_id')}: "
+                        f"{type(e).__name__}: {e}"
+                    )
+                    # Never drop a figure: render the watcher deterministic
+                    # fallback so the writer always has an image to include.
+                    try:
+                        from methods.pipeline_watcher import get_default_watcher
 
-                    print(f"[ERROR] Failed processing {plan.get('figure_id')}: {e}")
-                    traceback.print_exc()
+                        watcher = get_default_watcher()
+                        if watcher is not None:
+                            desc = (
+                                f"{plan.get('title', '')} {plan.get('objective', '')}"
+                            ).strip() or plan.get("figure_id", "")
+                            b64 = watcher.fallback_image_base64(
+                                desc, figure_id=plan.get("figure_id")
+                            )
+                            if b64:
+                                results.append(
+                                    {
+                                        "figure_id": plan.get("figure_id"),
+                                        "base64_img": b64,
+                                    }
+                                )
+                    except Exception:
+                        pass
+
+        by_id = {}
+        for r in results:
+            by_id.setdefault(r.get("figure_id"), r)
+        have_images = {fid for fid, r in by_id.items() if r.get("base64_img")}
+        for plan in plotting_plan:
+            fid = plan.get("figure_id")
+            if fid in have_images:
+                continue
+            desc = f"{plan.get('title', '')} {plan.get('objective', '')}".strip() or fid or ""
+            plot_type = str(plan.get("plot_type", "")).lower()
+            task_name = plot_type if plot_type in ("plot", "diagram") else (
+                "plot" if "chart" in plot_type or "plot" in plot_type else "diagram"
+            )
+            print(f"[WATCHER] Figure {fid} has no image; rendering pipeline fallback.")
+            fallback_fields = {
+                "figure_id": fid,
+                "title": plan.get("title", ""),
+                "task_name": task_name,
+                "description": desc,
+                "caption": plan.get("title", "") or "",
+                "aspect_ratio": plan.get("aspect_ratio", "16:9"),
+                "critic_history": [],
+                "base64_img": _fallback_image_for(
+                    desc, plan.get("title", ""), task_name
+                ),
+            }
+            if fid in by_id:
+                by_id[fid].update(fallback_fields)
+            else:
+                results.append(fallback_fields)
 
         if output_filepath:
             output_dir = os.path.dirname(output_filepath)

@@ -1,0 +1,226 @@
+.appLayout {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  background: var(--bg);
+}
+
+.topBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 56px;
+  padding: 0 var(--space-4);
+  border-bottom: 1px solid var(--border);
+  background: var(--bg);
+  position: sticky;
+  top: 0;
+  z-index: 100;
+}
+
+.topBarLeft {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+}
+
+.sidebarToggle {
+  display: none;
+  background: none;
+  border: none;
+  font-size: 1.5rem;
+  cursor: pointer;
+  color: var(--text-muted);
+}
+
+.brand {
+  font-weight: 700;
+  font-size: var(--text-lg);
+  letter-spacing: -0.02em;
+  color: var(--text);
+  text-decoration: none;
+}
+
+.topBarCenter {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  flex: 1;
+  max-width: 400px;
+}
+
+.commandPaletteBtn {
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: var(--space-1) var(--space-3);
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.commandPaletteBtn:hover {
+  background: var(--bg-muted);
+}
+
+.topBarRight {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.sidebar {
+  position: fixed;
+  top: 56px;
+  left: 0;
+  width: 240px;
+  height: calc(100vh - 56px);
+  border-right: 1px solid var(--border);
+  background: var(--bg);
+  z-index: 50;
+  transition: transform var(--dur-base) var(--ease);
+  transform: translateX(0);
+}
+
+.sidebar.closed {
+  transform: translateX(-100%);
+}
+
+.sidebarNav {
+  padding: var(--space-4);
+}
+
+.sidebarSection {
+  font-size: var(--text-xs);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-subtle);
+  margin: var(--space-4) 0 var(--space-2);
+}
+
+.sidebarNav ul {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.sidebarNav li {
+  margin-bottom: var(--space-1);
+}
+
+.navLink {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-md);
+  color: var(--text-muted);
+  text-decoration: none;
+  font-size: var(--text-sm);
+}
+
+.navLink:hover {
+  background: var(--bg-subtle);
+  color: var(--text);
+}
+
+.mainContent {
+  margin-left: 240px;
+  min-height: calc(100vh - 56px);
+  padding: var(--space-6);
+  transition: margin-left var(--dur-base) var(--ease);
+}
+
+.sidebar.closed ~ .mainContent {
+  margin-left: 0;
+}
+
+.sidebarOverlay {
+  display: none;
+  position: fixed;
+  top: 56px;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  background: rgba(15, 23, 42, 0.5);
+  z-index: 40;
+}
+
+.sidebar.open ~ .sidebarOverlay {
+  display: block;
+}
+
+.commandPalette {
+  position: fixed;
+  top: 80px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 560px;
+  max-width: 90vw;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-md);
+  z-index: 100;
+  padding: var(--space-4);
+}
+
+.commandPaletteInput {
+  width: 100%;
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  font-size: var(--text-sm);
+  color: var(--text);
+  font-family: inherit;
+}
+
+.commandPaletteInput:focus {
+  outline: 2px solid var(--accent);
+  border-color: var(--accent);
+}
+
+.commandPaletteResults {
+  max-height: 300px;
+  overflow-y: auto;
+  margin-top: var(--space-3);
+}
+
+.commandResult {
+  padding: var(--space-2) var(--space-3);
+  font-size: var(--text-sm);
+  color: var(--text);
+  cursor: pointer;
+}
+
+.commandResult:hover {
+  background: var(--bg-subtle);
+}
+
+.commandResult span {
+  color: var(--text-muted);
+  margin-right: var(--space-2);
+}
+
+@media (max-width: 768px) {
+  .sidebarToggle {
+    display: block;
+  }
+  .sidebar {
+    transform: translateX(-100%);
+  }
+  .sidebar.open {
+    transform: translateX(0);
+  }
+  .sidebar.closed ~ .mainContent,
+  .sidebar.open ~ .mainContent {
+    margin-left: 0;
+  }
+  .commandPalette {
+    width: 90vw;
+    left: 5vw;
+    right: 5vw;
+  }
+}

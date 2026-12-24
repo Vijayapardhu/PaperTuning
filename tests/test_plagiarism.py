@@ -175,6 +175,95 @@ def print_semantic_floor_info():
           % (res["score"] >= 0.25, res2["score"] >= 0.25))
 
 
+def test_own_input_not_flagged_by_surface_match():
+    """Restating the user's own idea is the paper's job, not plagiarism."""
+    idea = ("We compare the context window, output limit and voice language support of "
+            "five frontier AI virtual assistants: ChatGPT, Gemini, Copilot, Alexa+ and Siri AI.")
+    idx = make_index([("user_idea", idea)])
+    para = ("This study covers five consumer assistants available in December 2026: "
+            "ChatGPT, Google Gemini, Microsoft Copilot, Amazon Alexa+, and Siri AI. "
+            "For each one we extract context-window size, maximum output tokens, and "
+            "voice language coverage.")
+    res = score_paragraph(para, idx)
+    # Surface signals never compare against the user's own documents.
+    assert res["signals"]["verbatim"] == 0.0, res["signals"]
+    assert res["signals"]["near_copy"] == 0.0, res["signals"]
+    assert res["source_id"] == "user_idea", res
+    assert res["own_input"] is True, res
+    flagged = find_flagged(
+        [{"id": "p1", "section": "Introduction", "text": para}], idx, 0.25
+    )
+    assert not flagged, f"own-idea restatement flagged: {flagged}"
+    print("TEST 8 PASS: own idea not flagged by surface match "
+          "(verbatim=0.0 near_copy=0.0 semantic=%.3f)" % res["signals"]["semantic"])
+
+
+def test_own_input_verbatim_copy_still_flagged():
+    """A paragraph copied from the user's own idea still fails the higher bar."""
+    idea = ("We compare the context window, output limit and voice language support of "
+            "five frontier AI virtual assistants: ChatGPT, Gemini, Copilot, Alexa+ and Siri AI.")
+    idx = make_index([("user_idea", idea)])
+    flagged = find_flagged(
+        [{"id": "p2", "section": "Introduction", "text": idea}], idx, 0.25
+    )
+    assert flagged, "verbatim copy of the user's own idea was not flagged"
+    assert flagged[0]["threshold_applied"] == 0.75, flagged[0]
+    assert flagged[0]["score"] >= 0.75, flagged[0]
+    print("TEST 9 PASS: verbatim copy of own idea still flagged score=%.3f "
+          "threshold=%.2f" % (flagged[0]["score"], flagged[0]["threshold_applied"]))
+
+
+def test_front_matter_not_scored():
+    r"""Title, authors and keywords are metadata, not prose."""
+    tex = r"""
+\title{AI Virtual Assistants: A Specification-Centric Comparison of Frontier Assistants}
+\author{Soma Naidu \and M. Vijaya Pardhu \and Gandhi Mahaan}
+\maketitle
+\begin{IEEEkeywords}
+virtual assistants, specification transparency, context window
+\end{IEEEkeywords}
+\begin{abstract}
+We compare published specification numbers for five frontier assistants.
+\end{abstract}
+\section{Introduction}
+The study is restricted to officially published numbers for December 2026.
+"""
+    paras = extract_prose(tex)
+    texts = " ".join(p["text"] for p in paras)
+    assert "Specification-Centric Comparison" not in texts, texts[:200]
+    assert "Vijaya Pardhu" not in texts, texts[:200]
+    assert "specification transparency" not in texts, texts[:200]
+    assert "officially published numbers" in texts, texts[:200]
+    print("TEST 10 PASS: title/author/keywords excluded from prose; body kept")
+
+
+def test_rewrite_is_applied_to_returned_tex():
+    """Rewrites must reach the output — a no-op reassembly made the gate unfixable."""
+    import utils.plagiarism as pl
+
+    src = ("Knowledge distillation transfers the behaviour of a large teacher model "
+           "into a smaller student network trained on its softened outputs.")
+    tex = (
+        "\\documentclass{article}\n\\begin{document}\n"
+        "\\section{Introduction}\n" + src + "\n\\end{document}\n"
+    )
+    original_rewrite = pl.rewrite_flagged
+    pl.rewrite_flagged = lambda flagged, model_name: [
+        "Softened teacher outputs let a compact student network learn the larger "
+        "model's behaviour."
+    ]
+    try:
+        out, report = run_plagiarism_fix(
+            tex=tex, sources=[("distill_paper", src)], threshold=0.25, max_rounds=1
+        )
+    finally:
+        pl.rewrite_flagged = original_rewrite
+    assert src not in out, "rewrite was not applied to the returned tex"
+    assert "Softened teacher outputs" in out, out[:300]
+    assert report["paragraphs"][0]["rewritten"] is True, report["paragraphs"][0]
+    print("TEST 11 PASS: rewritten paragraph reaches the returned .tex")
+
+
 def main():
     print_semantic_floor_info()
     test_verbatim_flagged()
@@ -184,7 +273,11 @@ def main():
     test_validate_rewrite_drops_cite()
     test_quoted_cited_excluded()
     test_empty_sources_throws()
-    print("\nALL 7 TESTS PASSED")
+    test_own_input_not_flagged_by_surface_match()
+    test_own_input_verbatim_copy_still_flagged()
+    test_front_matter_not_scored()
+    test_rewrite_is_applied_to_returned_tex()
+    print("\nALL 11 TESTS PASSED")
 
 
 if __name__ == "__main__":

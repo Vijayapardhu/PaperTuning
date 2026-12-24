@@ -1,0 +1,146 @@
+/* ============================================================================
+   Paper Orchestra design tokens
+   Light theme by default; dark theme via [data-theme="dark"]
+   ============================================================================ */
+
+:root {
+  /* Neutrals */
+  --bg: #ffffff;
+  --bg-subtle: #f8fafc;
+  --bg-muted: #f1f5f9;
+  --border: #e2e8f0;
+  --border-strong: #cbd5e1;
+  --text: #0f172a;
+  --text-muted: #475569;
+  --text-subtle: #64748b;
+
+  /* Accent (scholarly indigo) */
+  --accent: #4338ca;
+  --accent-hover: #3730a3;
+  --accent-soft: #f3f0ff;
+  --accent-fg: #ffffff;
+
+  /* Semantic */
+  --success: #15803d;
+  --success-soft: #f0fdf4;
+  --warning: #b45309;
+  --warning-soft: #fffbeb;
+  --danger: #b91c1c;
+  --danger-soft: #fef2f2;
+  --info: #0284c7;
+  --info-soft: #f0f9ff;
+
+  /* Run and quality-gate states */
+  --state-queued: var(--text-subtle);
+  --state-running: var(--accent);
+  --state-succeeded: var(--success);
+  --state-failed: var(--danger);
+  --state-needs_review: var(--warning);
+
+  /* Type */
+  --font-sans: "Inter", system-ui, -apple-system, BlinkMacSystemFont,
+    "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-serif: ui-serif, Georgia, Cambria, "Times New Roman", Times, serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo,
+    Monaco, Consolas, monospace;
+  --text-xs: 12px;
+  --text-sm: 13px;
+  --text-base: 14px;
+  --text-md: 16px;
+  --text-lg: 20px;
+  --text-xl: 24px;
+  --text-2xl: 32px;
+  --text-3xl: 40px;
+  --text-hero: 52px;
+
+  /* Space: 4px grid */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-10: 40px;
+  --space-12: 48px;
+  --space-16: 64px;
+  --space-20: 80px;
+  --space-24: 96px;
+  --space-32: 128px;
+
+  /* Section gaps */
+  --section-gap: 80px;
+
+  /* Shape and depth */
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
+  --shadow-sm: 0 1px 2px rgb(15 23 42 / 0.06);
+  --shadow-md: 0 4px 12px rgb(15 23 42 / 0.08);
+  --shadow-lg: 0 10px 30px rgb(15 23 42 / 0.08);
+
+  /* Motion */
+  --dur-fast: 120ms;
+  --dur-base: 200ms;
+  --ease: cubic-bezier(0.2, 0, 0, 1);
+
+  /* Cream (research-paper back side) */
+  --cream: #fbfaf5;
+  --cream-strong: #f2ede1;
+  --border-cream: #ddd6c6;
+  --text-cream: #3d3226;
+}
+
+[data-theme="dark"] {
+  /* Neutrals */
+  --bg: #0b1020;
+  --bg-subtle: #0f172a;
+  --bg-muted: #1e293b;
+  --border: #1e293b;
+  --border-strong: #334155;
+  --text: #f1f5f9;
+  --text-muted: #cbd5e1;
+  --text-subtle: #94a3b8;
+
+  /* Accent */
+  --accent: #818cf8;
+  --accent-hover: #a5b4fc;
+  --accent-soft: #1e1b4b;
+  --accent-fg: #0b1020;
+
+  /* Semantic */
+  --success: #4ade80;
+  --success-soft: #064e3b;
+  --warning: #fbbf24;
+  --warning-soft: #713f12;
+  --danger: #f87171;
+  --danger-soft: #991b1b;
+  --info: #67e8f9;
+  --info-soft: #0c4a6e;
+
+  /* Run and quality-gate states */
+  --state-queued: var(--text-subtle);
+  --state-running: var(--accent);
+  --state-succeeded: var(--success);
+  --state-failed: var(--danger);
+  --state-needs_review: var(--warning);
+
+  /* Cream (research-paper back side) */
+  --cream: #161813;
+  --cream-strong: #1f221a;
+  --border-cream: #36342a;
+  --text-cream: #e7e5dc;
+}
+
+/* Reduce motion for users who request it */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

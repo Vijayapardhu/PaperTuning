@@ -27,14 +27,19 @@ import threading
 import dotenv
 
 from utils.common_utils import get_image_mime_type
+from utils.llm_env import api_key, llm_base_url, load_env_file, saas_mode
 from utils.openai_utils import (
+    call_compatible_models_with_content,
+    call_generic_models_with_text_prompt,
     call_nvidia_models_with_content,
     call_nvidia_models_with_text_prompt,
+    get_llm_client,
+    get_nvidia_client,
     parse_openai_json_results,
 )
 
 dot_file = os.path.join(os.path.dirname(__file__), "../.env")
-dotenv.load_dotenv(dot_file)
+load_env_file(dot_file)
 
 _genai_client = None
 _genai_client_lock = threading.Lock()
@@ -53,7 +58,9 @@ def get_genai_client() -> genai.Client:
             if _genai_client is None:
                 vertex_ai_project = os.getenv("VERTEX_AI_PROJECT")
                 vertex_ai_location = os.getenv("VERTEX_AI_LOCATION")
-                gemini_api_key = os.getenv("GEMINI_API_KEY")
+                gemini_api_key = (
+                    api_key("GEMINI_API_KEY") if saas_mode() else os.getenv("GEMINI_API_KEY")
+                )
 
                 if vertex_ai_project and vertex_ai_location:
                     print(
@@ -126,7 +133,16 @@ def parse_gemini_latex_results(response: str):
     if match:
         latex_string = match.group(1)
     else:
-        latex_string = response
+        latex_string = response.strip()
+        # A truncated response loses the closing fence, so the regex above
+        # misses; drop a leading ```latex / ``` fence line and any trailing
+        # fence so the saved .tex stays compilable downstream.
+        if latex_string.startswith("```"):
+            nl = latex_string.find("\n")
+            latex_string = latex_string[nl + 1:] if nl != -1 else ""
+        stripped = latex_string.rstrip()
+        if stripped.endswith("```"):
+            latex_string = stripped[:-3].rstrip()
     return latex_string
 
 
@@ -174,11 +190,28 @@ def call_gemini_with_contents(
     """
     Calls the Gemini API (text-only) with retry logic and exponential backoff.
     """
-    # NVIDIA models (via OpenCode's NVIDIA API) use the OpenAI-compatible client.
+    # Provider-driven routing: the run has one OpenAI-compatible endpoint.
+    if llm_base_url():
+        return _call_compatible_with_contents(
+            contents,
+            model_name,
+            get_llm_client(),
+            "LLM",
+            max_retries=max_retries,
+            base_interval_sec=base_interval_sec,
+            result_parsing_func=result_parsing_func,
+            generation_configs=generation_configs,
+            check_parsed_response_not_none=check_parsed_response_not_none,
+        )
+
+    # NVIDIA models (standalone mode) use the OpenAI-compatible client.
     if "nvidia" in model_name.lower() or "nemotron" in model_name.lower():
-        return _call_nvidia_with_contents(
-            contents=contents,
-            model_name=model_name,
+        return _call_compatible_with_contents(
+            contents,
+            model_name,
+            get_nvidia_client(),
+            "NVIDIA",
+            drop_images=True,
             max_retries=max_retries,
             base_interval_sec=base_interval_sec,
             result_parsing_func=result_parsing_func,
@@ -242,9 +275,12 @@ def call_gemini_with_contents(
     return {"raw_response": raw_response, "parsed_response": parsed_response}
 
 
-def _call_nvidia_with_contents(
+def _call_compatible_with_contents(
     contents: types.Content,
     model_name: str,
+    client,
+    label: str,
+    drop_images: bool = False,
     max_retries: int = 5,
     base_interval_sec: int = 5,
     result_parsing_func: callable = parse_openai_json_results,
@@ -252,9 +288,9 @@ def _call_nvidia_with_contents(
     check_parsed_response_not_none: bool = True,
 ):
     """
-    Route a Gemini-style `contents` (list of types.Part) to the NVIDIA
-    OpenAI-compatible client. Text parts are sent as text, image inline_data as
-    image_url data URIs, and PDF inline_data is extracted to text via pypdf.
+    Route a Gemini-style `contents` (list of types.Part) to any OpenAI-compatible
+    endpoint. Text parts are sent as text, image inline_data as image_url data
+    URIs, and PDF inline_data is extracted to text via pypdf.
     """
     import io
 
@@ -301,9 +337,12 @@ def _call_nvidia_with_contents(
     if "temperature" in cfg:
         cfg.pop("temperature")
 
-    return call_nvidia_models_with_content(
-        content=content_parts,
-        model_name=model_name,
+    return call_compatible_models_with_content(
+        client,
+        content_parts,
+        model_name,
+        label,
+        drop_images=drop_images,
         generation_configs=cfg,
         result_parsing_func=result_parsing_func,
         check_parsed_response_not_none=check_parsed_response_not_none,
@@ -322,16 +361,42 @@ def call_gemini_with_text_prompt(
     max_retries: int = 5,
     base_interval_sec: int = 5,
 ):
+    # Provider-driven routing (see call_gemini_with_contents).
+    if llm_base_url():
+        cfg = dict(generation_configs) if generation_configs else {}
+        system_prompt = None
+        if "system_instruction" in cfg:
+            system_prompt = cfg.pop("system_instruction")
+        if "temperature" in cfg:
+            cfg.pop("temperature")
+        return call_generic_models_with_text_prompt(
+            prompt=prompt,
+            model_name=model_name,
+            result_parsing_func=result_parsing_func,
+            generation_configs=cfg,
+            check_parsed_response_not_none=check_parsed_response_not_none,
+            max_retries=max_retries,
+            base_interval_sec=base_interval_sec,
+            system_prompt=system_prompt,
+        )
+
     # NVIDIA models (via OpenCode's NVIDIA API) use the OpenAI-compatible client.
     if "nvidia" in model_name.lower() or "nemotron" in model_name.lower():
+        cfg = dict(generation_configs) if generation_configs else {}
+        system_prompt = None
+        if "system_instruction" in cfg:
+            system_prompt = cfg.pop("system_instruction")
+        if "temperature" in cfg:
+            cfg.pop("temperature")
         return call_nvidia_models_with_text_prompt(
             prompt=prompt,
             model_name=model_name,
             result_parsing_func=result_parsing_func,
-            generation_configs=generation_configs,
+            generation_configs=cfg,
             check_parsed_response_not_none=check_parsed_response_not_none,
             max_retries=max_retries,
             base_interval_sec=base_interval_sec,
+            system_prompt=system_prompt,
         )
 
     contents = [types.Part(text=prompt)]

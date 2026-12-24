@@ -40,7 +40,8 @@ CRITICAL INSTRUCTIONS:
    - Extract numerical data directly from 'experimental_log.md'.
    - Use the `booktabs` package format (\\toprule, \\midrule, \\bottomrule).
    - Do not hallucinate numbers. Use the exact values provided in the log.
-   - Make sure all tables appear before the Conclusion section, unless it's placed in an Appendix.
+    - Make sure all tables appear before the Conclusion section, unless it's placed in an Appendix.
+    - LAYOUT BUDGET (hard constraint): your tables must fit the page. For a `table*` (both columns), sum(p-column widths) + 2*\\tabcolsep per column must be <= \\textwidth (IEEE conference: 18.19cm total; a single-column `table` gets roughly half, ~8.8cm). Prefer p-columns over r/l/c for any cell that may wrap, set \\setlength{\\tabcolsep}{3pt} and \\footnotesize or \\scriptsize for wide tables, and never use \\resizebox to shrink text below 7pt. A table that spills past the margin (Overfull \\hbox) is a failed table.
 
 3. Citations:
    - The 'outline.json' provides a list of `citation_candidates` for specific subsections.

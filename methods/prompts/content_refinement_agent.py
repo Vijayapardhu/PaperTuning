@@ -51,6 +51,7 @@ YOUR GOAL:
 #### 4. LaTeX & Citation Integrity
 - Structure: Do not break the LaTeX compilation. Keep packages and environments stable. If using `figure*` for wide figures, ensure they are closed with `\\end{figure*}` (not `\\end{figure}`). Check for completeness.
 - Citations: Use ONLY keys from `citation_map.json`.
+- Layout budget (hard constraint): every `table*` must fit one line width: sum of p-column widths + 2*\\tabcolsep per column <= \\textwidth (IEEE conference \\textwidth is 18.19cm; a single-column `table` gets roughly half). Convert r/l/c columns to p-columns when a cell may wrap, shrink \\tabcolsep (e.g. 3pt) or use \\footnotesize/\\scriptsize for wide tables. Never emit a table that produces an Overfull \\hbox in the pdflatex log, and never use \\resizebox to shrink table text below 7pt. If the prompt's Deterministic Layout Report lists an overflow, fixing it is mandatory.
 
 ### OUTPUT FORMAT (STRICT)
 You MUST return your response in two distinct code blocks in this exact order:

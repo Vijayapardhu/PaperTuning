@@ -34,6 +34,7 @@ Synthesize `experimental_log.md` and `idea.md` to identify the most compelling e
 * The `plot_type` MUST be exactly "plot" or "diagram". If it is a plot, specify the specific chart type (e.g., Radar Chart) inside the `objective`.
 * The `data_source` MUST be exactly "idea.md", "experimental_log.md", or "both".
 * Determine the ideal `aspect_ratio` for each figure. The aspect_ratio MUST be exactly one of: "1:1", "1:4", "2:3", "3:2", "3:4", "4:1", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9".
+* Length-aware figure budget: for this manuscript include at most {diagram_budget} diagram(s) (`plot_type` "diagram") and at most {figure_budget} figure(s) in total across plots and diagrams. Short drafts get 1 diagram; each additional ~1800 words of methodology + experimental log allows one more diagram (max 5). Order `plotting_plan` with the most essential figures first.
 * The `figure_id` MUST be a semantically meaningful string identifier summarizing the plot contents, like "fig_framework_overview" or "fig_ablation_study_parameter_sensitivity". It MUST NOT contain the word "Figure".
 * Output Focus: Create an array of objects for the `plotting_plan` key.
 

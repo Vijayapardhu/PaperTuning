@@ -35,9 +35,20 @@ from typing import List, Dict
 from methods.prompts.section_writing_agent import section_writing_agent_prompt
 from utils.gemini_utils import parse_gemini_latex_results
 from utils.llm_backend_utils import call_llm_with_images
+from utils.pdf_utils import assert_complete_latex
 
 import json
-from typing import List, Dict
+import os
+
+# The section-writing prompt carries the whole reference library; sending a full
+# abstract for every reference blew the request up to ~133 KB and the endpoint
+# never answered. Cap what each reference contributes — keys, titles, authors and
+# years stay exact.
+MAX_CITATION_ABSTRACT_CHARS = 400
+# The model is a reasoning model (it spends tokens on reasoning_content before
+# the LaTeX), so the completion is bounded but generous; streaming keeps progress
+# observable and lets the read timeout apply per chunk.
+SECTION_WRITING_MAX_TOKENS = int(os.environ.get("PAPER_SECTION_MAX_TOKENS", "16384"))
 
 
 class SectionWritingAgent:
@@ -118,6 +129,8 @@ class SectionWritingAgent:
                 authors += " et al."
             year = data.get("year", "N/A")
             abstract = data.get("abstract", "No abstract available.")
+            if len(abstract) > MAX_CITATION_ABSTRACT_CHARS:
+                abstract = abstract[:MAX_CITATION_ABSTRACT_CHARS].rstrip() + " …"
 
             context += f"--- Key: {key} ---\n"
             context += f"Title: {title}\n"
@@ -204,12 +217,16 @@ Here are the input materials for the paper.
             generation_configs={
                 "system_instruction": self.system_prompt,
                 "temperature": 0.7,
+                "max_tokens": SECTION_WRITING_MAX_TOKENS,
+                "stream": True,
             },
             model_name=self.model_name,
             result_parsing_func=parse_gemini_latex_results,
             check_parsed_response_not_none=True,
         )
-        cleaned_latex = response_dict["parsed_response"]
+        cleaned_latex = assert_complete_latex(
+            response_dict["parsed_response"], "SectionWritingAgent"
+        )
 
         with open(output_path, "w", encoding="utf-8") as f:
             f.write(cleaned_latex)

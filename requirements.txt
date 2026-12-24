@@ -2,6 +2,7 @@ google-genai
 joblib
 json_repair
 matplotlib
+mistralai
 numpy
 openai
 opencv-python
@@ -17,5 +18,11 @@ streamlit
 thefuzz
 tqdm
 rapidfuzz==3.13.0
+rapidocr-onnxruntime
 datasketch==2.0.0
 sentence-transformers==5.0.0
+# Diagram engines: graphviz wrapper (also needs the system Graphviz `dot`
+# binary on PATH, https://graphviz.org/download/) and adjustText for
+# scatter/bar label collision resolution.
+graphviz
+adjustText

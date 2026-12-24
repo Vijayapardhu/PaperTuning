@@ -1,0 +1,37 @@
+{
+  "style": "house-v1",
+  "exemplars": [
+    {
+      "id": "fig_architecture",
+      "kind": "diagram",
+      "width": "double",
+      "file": "fig_architecture.py",
+      "title": "Reference architecture (orchestrator + agents + gateway + context store)",
+      "keywords": ["architecture", "system", "overview", "framework", "orchestrator", "agents", "components", "gateway", "store", "module", "platform"]
+    },
+    {
+      "id": "fig_sequence",
+      "kind": "diagram",
+      "width": "single",
+      "file": "fig_sequence.py",
+      "title": "Message sequence between agents with a revision loop",
+      "keywords": ["sequence", "interaction", "messages", "workflow", "protocol", "request", "response", "loop", "steps", "actors", "turn"]
+    },
+    {
+      "id": "fig_context_loop",
+      "kind": "diagram",
+      "width": "single",
+      "file": "fig_context_loop.py",
+      "title": "Execution loop with decision diamond and repair edge",
+      "keywords": ["flowchart", "flow", "loop", "decision", "process", "pipeline", "control", "feedback", "repair", "retry", "check", "verify", "while"]
+    },
+    {
+      "id": "fig_context_budget",
+      "kind": "diagram",
+      "width": "single",
+      "file": "fig_context_budget.py",
+      "title": "Schematic composition of context into a fixed budget",
+      "keywords": ["budget", "composition", "allocation", "window", "context", "prompt", "parts", "segments", "memory", "mix", "proportion"]
+    }
+  ]
+}
